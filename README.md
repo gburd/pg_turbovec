@@ -547,14 +547,25 @@ cargo pgrx install --release --no-default-features --features pg16
 
 ### Nix flake
 
-The repo ships a flake with one package per supported PostgreSQL
-major (`pg_turbovec_13` … `pg_turbovec_19`; `default` = PG18):
+The repo ships a flake with one package per PostgreSQL major that its
+pinned nixpkgs still ships: `pg_turbovec_15` … `pg_turbovec_19`, and
+`default` = PG19 (19.0 GA).  nixpkgs removes a major once it reaches EOL
+(13 in 2025-11, 14 in 2026-11), so the flake builds exactly the majors
+nixpkgs carries; pg_turbovec itself still supports 13–19 from source
+(`cargo pgrx`, see above).  Packages are Linux-only (`x86_64-linux`,
+`aarch64-linux`): nixpkgs' `buildPgrxExtension` marks pgrx extensions
+broken on Darwin.  The dev shell evaluates on every supported system.
 
 ```bash
-# Build the PG18 extension:
-nix build github:gburd/pg_turbovec#pg_turbovec_18
+# Build the PG19 extension:
+nix build github:gburd/pg_turbovec#pg_turbovec_19
 # result/lib/pg_turbovec.so
-# result/share/postgresql/extension/pg_turbovec--2.10.2.sql + .control
+# result/share/postgresql/extension/pg_turbovec--X.Y.Z.sql + .control
+
+# Or a PostgreSQL 19 with the extension already installed:
+nix build --impure --expr '(let f = builtins.getFlake "github:gburd/pg_turbovec"; in
+  f.inputs.nixpkgs.legacyPackages.x86_64-linux.postgresql_19.withPackages
+    (_: [ f.packages.x86_64-linux.pg_turbovec_19 ]))'
 ```
 
 On PostgreSQL 18+ you can point a stock server at the store path
@@ -565,7 +576,7 @@ extension_control_path = '$system:/nix/store/…-pg_turbovec-X.Y.Z/share/postgre
 dynamic_library_path   = '$libdir:/nix/store/…-pg_turbovec-X.Y.Z/lib'
 ```
 
-For PG13–17, copy (or symlink) `lib/pg_turbovec.so` into `pg_config
+For PG15–17, copy (or symlink) `lib/pg_turbovec.so` into `pg_config
 --pkglibdir` and `share/postgresql/extension/*` into `pg_config
 --sharedir`/extension, or overlay the extension into nixpkgs'
 `postgresql_NN.pkgs`. A dev shell with the full toolchain (rust,

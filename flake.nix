@@ -12,7 +12,17 @@
       nixpkgs,
       flake-utils,
     }:
-    flake-utils.lib.eachDefaultSystem (
+    let
+      # nixpkgs 26.11 dropped x86_64-darwin; list the systems it still supports
+      # rather than flake-utils' default set, so `nix flake check --all-systems`
+      # evaluates.
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+      ];
+    in
+    flake-utils.lib.eachSystem systems (
       system:
       let
         pkgs = import nixpkgs { inherit system; };
@@ -31,7 +41,12 @@
           };
           cargoHash = "sha256-ZUxcx6AXzv5IahiKl3YfqPh9A9PL/QbL6qcGBdp/hNc=";
           nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = [ pkgs.openssl ];
+          # zstd: zstd-sys links the system libzstd via pkg-config on current
+          # nixpkgs (the 2026-11-29 lock); nixpkgs' own cargo-pgrx lists it too.
+          buildInputs = [
+            pkgs.openssl
+            pkgs.zstd
+          ];
           # cargo-pgrx's test suite wants a pgrx-init'd home; skip.
           doCheck = false;
           meta.mainProgram = "cargo-pgrx";
@@ -76,18 +91,35 @@
           };
       in
       {
-        packages = {
-          pg_turbovec_13 = mkTurbovec pkgs.postgresql_13;
-          pg_turbovec_14 = mkTurbovec pkgs.postgresql_14;
-          pg_turbovec_15 = mkTurbovec pkgs.postgresql_15;
-          pg_turbovec_16 = mkTurbovec pkgs.postgresql_16;
-          pg_turbovec_17 = mkTurbovec pkgs.postgresql_17;
-          pg_turbovec_18 = mkTurbovec pkgs.postgresql_18;
-          # PG19 is upstream beta; experimental, mirrors the Cargo pg19 feature.
-          pg_turbovec_19 = mkTurbovec pkgs.postgresql_19;
-          # `nix build` default: the current GA-latest PostgreSQL.
-          default = mkTurbovec pkgs.postgresql_18;
-        };
+        # nixpkgs drops a PostgreSQL major once it reaches EOL and leaves a
+        # throwing alias in its place (postgresql_13 in 2025-11, postgresql_14
+        # in 2026-11), so build only the majors this nixpkgs still ships.
+        # Cargo's pg13..pg19 features and CI (pgrx's own PostgreSQL download)
+        # still cover every major; only the Nix packages follow nixpkgs.
+        # buildPgrxExtension marks every pgrx extension broken on Darwin, so
+        # the packages are Linux-only; the devShell stays on every system.
+        packages = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+          let
+            majors = [
+              "13"
+              "14"
+              "15"
+              "16"
+              "17"
+              "18"
+              "19"
+            ];
+            shipped = builtins.filter (v: (builtins.tryEval pkgs."postgresql_${v}".version).success) majors;
+          in
+          lib.listToAttrs (
+            map (v: lib.nameValuePair "pg_turbovec_${v}" (mkTurbovec pkgs."postgresql_${v}")) shipped
+          )
+          // {
+            # `nix build` default: the current GA-latest PostgreSQL (19.0 GA
+            # 2026-11-16).
+            default = mkTurbovec pkgs.postgresql_19;
+          }
+        );
 
         devShells.default = pkgs.mkShell {
           buildInputs = with pkgs; [
@@ -100,7 +132,10 @@
             openssl
             openblas
             libclang.lib
-            postgresql_18
+            postgresql_19
+            # nixpkgs ships pg_config as its own output (not in bin/); put it on
+            # PATH so `cargo pgrx init --pg19 "$(command -v pg_config)"` works.
+            postgresql_19.pg_config
             bison
             flex
             readline

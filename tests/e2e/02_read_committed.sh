@@ -16,7 +16,6 @@ other=$(mktemp)
 cat > "$other" <<OTHER
 #!/usr/bin/env bash
 set -euo pipefail
-export PGOPTIONS="-c search_path=public,turbovec"
 v="('[' || array_to_string(array(SELECT sin(\$1 * 0.37 + s)::float8 FROM generate_series(1, 32) s), ',') || ']')::turbovec.vector"
 psql -X -q -v ON_ERROR_STOP=1 -c "INSERT INTO rc VALUES (\$1, \$v)"
 OTHER

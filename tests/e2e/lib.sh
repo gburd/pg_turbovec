@@ -2,7 +2,13 @@
 # Shared helpers for tests/e2e cases (sourced).  Every case creates its own
 # table, so cases are independent and may run in any order.
 set -euo pipefail
-export PGOPTIONS="-c search_path=public,turbovec"
+# search_k covers the whole corpus (every case has ~2000 rows), so the exact
+# rerank sees every candidate and `found` tests whether a row is in the index,
+# not how the 4-bit ranking orders near-duplicates.  The `vec` generator puts
+# ~28 rows within 0.001 cosine of each other, and at the default search_k = 32
+# a row misses itself about 22% of the time on the classic (AVX2) kernel
+# layout, which failed CI legs that landed on AMD runners.
+export PGOPTIONS="-c search_path=public,turbovec -c turbovec.search_k=4096"
 q() { psql -X -q -A -t -v ON_ERROR_STOP=1 "$@"; }
 vec() { # vec <seed>: a deterministic 32-d vector literal
     echo "('[' || array_to_string(array(SELECT sin($1 * 0.37 + s)::float8 FROM generate_series(1, 32) s), ',') || ']')::turbovec.vector"

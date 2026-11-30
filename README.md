@@ -1049,6 +1049,8 @@ The `real[]` (or `text`) bridge is the supported interop path.
   and the latest measured numbers.
 - [`docs/PARITY_GAPS.md`](docs/PARITY_GAPS.md) - feature-by-feature
   comparison against pgvector.
+- [`docs/COMPARE_PG_PINECONE.md`](docs/COMPARE_PG_PINECONE.md) - a
+  source/doc review of Pinecone's pg_pinecone (not benchmarked).
 - [`docs/PARTITIONED_SCALE.md`](docs/PARTITIONED_SCALE.md) - scaling
   past PostgreSQL's single-table ceiling to billions of vectors via
   hash-partitioning + per-partition indexes + native `Merge Append`.

@@ -63,3 +63,27 @@ including over a relocated copy, in both classic and planes layouts
 Phase S2b (one decoded index per relation in shared memory). Upstream
 candidate only if upstream wants foreign-memory search; otherwise a
 long-lived carry.
+
+## 2026-11-14 and 2026-11-20: carry #8 (e-means), pinned at `carry/emeans` = `545febc`
+
+`662084c` adds the `cluster` module (deterministic Euclidean Lloyd and
+e-means k-means; e-means is pg_turbovec's default IVF trainer since 2.16.0).
+`545febc` (pg_turbovec 2.16.3) runs e-means batch assignment and the revival
+coverage scan on the rayon pool; centroids stay byte-identical
+(`emeans_determinism_independent_of_rayon_pool`). Filed as upstream issue
+#570, with no maintainer response so far.  The `gburd:emeans-pr` branch
+(`6571c54`) predates `545febc` and must be refreshed before any PR.  Fork
+`main` is still `1202a9e` (carry #7); `carry/emeans` sits directly on it.
+
+## 2026-11-30: upstream check, nothing to merge
+
+upstream `main` is still `c3b043b` (1.1.2), an ancestor of `545febc`, so the
+fork carries 14 commits on top of upstream and has nothing to pull.  Upstream
+has not adopted any carry, so all eight stay.  Unmerged upstream WIP branches,
+none pulled: `feat/ivf-residual` (35 commits, IVF residual coding; the one to
+watch, since it touches the path pg_turbovec's IVF index uses),
+`fix/masked-parallel-gate` (#557, mostly already on main),
+`perf/2bit-hillclimb-2`, and `security/agent-token-isolation` (CI only).
+Checked on EC2 Fedora 44 with the flake's nixpkgs rustc 1.99.1 (LLVM 21, so
+carry #5's inline-asm path): `cargo test --release --lib` on `545febc`
+passes 191/0.

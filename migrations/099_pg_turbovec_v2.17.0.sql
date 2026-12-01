@@ -1,0 +1,17 @@
+-- pg_turbovec v2.17.0
+--
+-- MINOR: filter column, and a cancellable IVF build.
+-- (1) A turbovec index may name one plain column after the vector column:
+--     CREATE INDEX ON items USING turbovec (emb vec_cosine_ops, tenant_id);
+--     CREATE INDEX ON items (tenant_id);
+-- A query's `WHERE tenant_id = v` then narrows the vector search to the rows
+-- the btree returns: exact (recall 1.0) when they fit the candidate window,
+-- and IVF probes widened by 1/selectivity otherwise.  Nothing is stored in
+-- the index; types int2/int4/int8/text/uuid/bool/date.
+-- (2) IVF coarse training (e-means and Lloyd) polls for cancel/terminate once
+-- per batch or iteration: a CREATE INDEX now stops within a fraction of a
+-- second instead of after the whole training.
+--
+-- No wire-format change (v8), no REINDEX.  ALTER EXTENSION pg_turbovec UPDATE
+-- TO '2.17.0' adds the new operator classes and turbovec.last_filter_mode().
+-- Intentionally empty apart from this comment.

@@ -87,3 +87,14 @@ watch, since it touches the path pg_turbovec's IVF index uses),
 Checked on EC2 Fedora 44 with the flake's nixpkgs rustc 1.99.1 (LLVM 21, so
 carry #5's inline-asm path): `cargo test --release --lib` on `545febc`
 passes 191/0.
+
+## 2026-12-01: carry #8 follow-up, `cluster_emeans_cancellable` (`carry/emeans` = `e3d6bb5`)
+
+`cluster_emeans_cancellable` takes a stop predicate polled once per
+mini-batch and returns `None` when it fires; `cluster_emeans_tuned` runs the
+same loop with a predicate that never fires, so the existing entry points are
+bit-identical (`emeans_cancellable_matches_uncancelled_and_stops_early`).
+pg_turbovec 2.17.0 pins it and installs a predicate reading PostgreSQL's
+pending-interrupt flags: a cancel during a 400k x 256-d `lists = 2000` build
+lands in 0.3 s instead of 187 s.  turbovec lib tests 192/0 on EC2.  Part of
+the e-means upstream proposal (issue #570) if it is ever invited.

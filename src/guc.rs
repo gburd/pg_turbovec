@@ -14,6 +14,8 @@
 //! | `turbovec.probes`                | int  | 16      | 1..=65536      |
 //! | `turbovec.iterative_scan`        | enum | off     | off, relaxed_order |
 //! | `turbovec.max_scan_tuples`       | int  | 20000   | 1..=10_000_000 |
+//! | `turbovec.filter_max_matches`    | int  | 1000000 | 1..=i32::MAX   |
+//! | `turbovec.filter_exact_max`      | int  | 1024    | 0..=10_000_000 |
 //! | `turbovec.ivf_max_delta_pct`     | int  | 10      | 0..=100 |
 //! | `turbovec.build_parallelism`     | int  | 0       | 0..=128        |
 //! | `turbovec.scan_parallelism`      | int  | 0       | 0..=128        |
@@ -506,6 +508,20 @@ pub static ITERATIVE_SCAN: GucSetting<IterativeScanMode> =
 /// `hnsw.max_scan_tuples` default of 20000.
 pub static MAX_SCAN_TUPLES: GucSetting<i32> = GucSetting::<i32>::new(20_000);
 
+/// v2.17.0 filter column: the most heap rows a filter-column lookup may
+/// collect before the scan gives up narrowing and lets the executor
+/// post-filter (`index/filter.rs`).  Bounds the per-scan TID set (8 bytes
+/// plus hash overhead per row) on a filter that matches most of the table,
+/// where narrowing buys little anyway.
+pub static FILTER_MAX_MATCHES: GucSetting<i32> = GucSetting::<i32>::new(1_000_000);
+
+/// v2.17.0 filter column: a filtered scan whose matches number at most this
+/// many scores and exactly reranks all of them (recall 1.0, `exact` mode in
+/// `turbovec.last_filter_mode()`); more matches are masked into the kernel
+/// with IVF probes widened by 1/selectivity (`masked`).  The rerank costs a
+/// heap fetch and an exact distance per match, so this bounds that cost.
+pub static FILTER_EXACT_MAX: GucSetting<i32> = GucSetting::<i32>::new(1024);
+
 /// Parity gap #2 (v1.8.0): caps the rayon thread pool `ambuild`
 /// uses for the CPU-heavy quantize + SIMD-repack phases. turbovec's
 /// `encode` and `pack::repack` are embarrassingly parallel per-row,
@@ -918,6 +934,32 @@ pub fn register_gucs() {
         ),
         &MAX_SCAN_TUPLES,
         1,
+        10_000_000,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+
+    GucRegistry::define_int_guc(
+        c_str(b"turbovec.filter_max_matches\0"),
+        c_str(b"Max rows a filter-column lookup collects before falling back to post-filtering (default 1000000).\0"),
+        c_str(
+            b"A turbovec index with a filter column (CREATE INDEX ... USING turbovec (emb, col)) narrows the vector search to the rows matching WHERE col = v, looked up in a btree on col. Past this many matches the scan stops narrowing and the executor filters after the vector search instead, bounding the per-scan memory.\0",
+        ),
+        &FILTER_MAX_MATCHES,
+        1,
+        i32::MAX,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+
+    GucRegistry::define_int_guc(
+        c_str(b"turbovec.filter_exact_max\0"),
+        c_str(b"Max filter-column matches scored and reranked exactly (recall 1.0) (default 1024).\0"),
+        c_str(
+            b"A filtered scan (CREATE INDEX ... USING turbovec (emb, col), WHERE col = v) whose matches number at most this many scores all of them and reranks them exactly against the heap, so the filtered top-k is exact. Above it the matches are masked into the vector search and IVF probes widen by 1/selectivity. Each exact candidate costs a heap fetch and a distance; raise for exactness on larger filters, lower to bound that cost.\0",
+        ),
+        &FILTER_EXACT_MAX,
+        0,
         10_000_000,
         GucContext::Userset,
         GucFlags::default(),

@@ -792,7 +792,23 @@ The `turbovec` AM supports the full PostgreSQL index lifecycle:
 
 ### Filtered (hybrid) search
 
-Three patterns, one decision matrix — full guide in
+For the common `WHERE col = v` case, give the index a **filter column**
+(v2.17.0) and keep a plain btree on that column:
+
+```sql
+CREATE INDEX items_emb ON items USING turbovec (embedding vec_cosine_ops, tenant_id);
+CREATE INDEX items_tenant ON items (tenant_id);
+
+SELECT id FROM items WHERE tenant_id = $1 ORDER BY embedding <=> $2 LIMIT 10;
+```
+
+The scan narrows the vector search to that tenant's rows: exact (recall 1.0)
+up to `turbovec.filter_exact_max` matches, and IVF probes widened by
+1/selectivity beyond that.  On 200k x 64-d IVF at 1% selectivity it returns
+recall@10 1.000 where the single-column index post-filters to 0.030
+([`docs/FILTERING.md` § 2.5](docs/FILTERING.md#25-filter-column-v2170)).
+
+For anything else there are three more patterns and a decision matrix in
 [`docs/FILTERING.md`](docs/FILTERING.md): a **partial index**
 (`CREATE INDEX ... WHERE tenant_id = X`) for known filter values,
 the **in-kernel allowlist** `turbovec.knn(..., allowed)` for
@@ -936,7 +952,7 @@ nibble-LUT kernels (NEON, AVX2, AVX-512BW).
 
 ## Configuration
 
-`pg_turbovec` exposes 22 GUCs under the `turbovec.*` namespace (all
+`pg_turbovec` exposes 24 GUCs under the `turbovec.*` namespace (all
 USERSET — settable per session). The full reference with tuning
 guidance is in [docs/PRODUCTION.md](docs/PRODUCTION.md); the most
 commonly-tuned ones:
@@ -951,6 +967,8 @@ commonly-tuned ones:
 | `turbovec.iterative_scan`        | enum | `off`   | off, relaxed_order |
 | `turbovec.max_probes`            | int  | `64`    | `1..=65536`    |
 | `turbovec.max_scan_tuples`       | int  | (see docs) |             |
+| `turbovec.filter_max_matches`    | int  | `1000000` | `1..`        |
+| `turbovec.filter_exact_max`      | int  | `1024`  | `0..=10000000` |
 | `turbovec.out_of_core`           | enum | `auto`  | off, auto, on  |
 | `turbovec.coarse_graph`          | enum | `auto`  | off, auto, on  |
 | `turbovec.graph_ef`              | int  | `0`     | 0 auto (=512) / `1..=1000000` |
@@ -1074,6 +1092,32 @@ The `real[]` (or `text`) bridge is the supported interop path.
   (`cargo pgrx run pg16`, then `\i tests/03_full_demo.sql`).
 
 ## FAQ
+
+**Why does a query return fewer rows than its `LIMIT` after deletes or
+updates?**
+
+The index scan hands the executor its first `turbovec.search_k` candidates
+(32 by default, widened at high dimensions), and the executor drops every
+candidate whose row the query's snapshot cannot see: rows deleted or updated
+but not yet vacuumed, other transactions' uncommitted inserts, and rolled-back
+inserts not yet vacuumed.  With `turbovec.iterative_scan = off` (the default)
+nothing replaces them, so a `LIMIT 10` can return fewer than 10 rows when many
+of the nearest index entries are invisible.  On 5,000 rows with the 30 nearest
+deleted and no VACUUM, a top-10 returned 2 rows; with 55 deleted, 0; after
+VACUUM, 10.  pgvector's HNSW and IVFFlat indexes behave the same way.
+
+To get the full `LIMIT`:
+
+- `SET turbovec.iterative_scan = relaxed_order;` refills from the index until
+  the `LIMIT` is met (bounded by `turbovec.max_scan_tuples`).  It is off by
+  default because it costs latency on every query (`docs/PRODUCTION.md`).
+- Raise `turbovec.search_k` above the number of invisible near neighbours you
+  expect.
+- Let VACUUM (autovacuum) run: it removes dead entries from the index.
+
+The same mechanism is why a selective `WHERE` can under-return; for an
+equality filter, use a filter column ([Filtered search](#filtered-hybrid-search)).
+Reported by txfs19260817.
 
 **Is `pg_turbovec` a drop-in replacement for `pgvector`?**
 

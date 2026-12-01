@@ -10050,7 +10050,7 @@ mod tests {
             "2.7.0", "2.7.1", "2.7.2", "2.7.3", "2.7.4", "2.7.5", "2.7.6", "2.8.0", "2.8.1",
             "2.8.2", "2.8.3", "2.8.4", "2.9.0", "2.10.0", "2.10.1", "2.10.2", "2.10.3", "2.11.0",
             "2.12.0", "2.12.1", "2.13.0", "2.14.0", "2.14.1", "2.15.0", "2.15.1", "2.15.2",
-            "2.16.0", "2.16.1", "2.16.2", "2.16.3", "2.16.4",
+            "2.16.0", "2.16.1", "2.16.2", "2.16.3", "2.16.4", "2.17.0",
         ];
         let expected_owned: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
         // Say WHICH versions differ, not just that they do. This assertion has
@@ -11237,6 +11237,430 @@ mod tests {
             "all-cells scan must find the query row"
         );
         assert_distinct_ids(&ivf_all);
+    }
+
+    // ---- v2.17.0 filter column (index/filter.rs) ----
+
+    /// A 4,000-row table with a `tenant` column (40 tenants, 100 rows each,
+    /// interleaved so every tenant spans the whole heap and every IVF
+    /// cell) and a btree on it.
+    fn filter_make_corpus(table: &str) {
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint, tenant int, emb vector)"
+        ))
+        .unwrap();
+        Spi::run(&format!(
+            "INSERT INTO {table} \
+             SELECT g, g % 40, ('[' || array_to_string(array(\
+                SELECT sin(g::float8 / 50.0 + s::float8)::float8 \
+                FROM generate_series(1, 16) s), ',') || ']')::vector \
+             FROM generate_series(1, 4000) g"
+        ))
+        .unwrap();
+        Spi::run(&format!("CREATE INDEX {table}_tenant ON {table} (tenant)")).unwrap();
+        Spi::run(&format!("ANALYZE {table}")).unwrap();
+    }
+
+    /// The exact top-`k` ids among `tenant = t`, by a heap sort (no index).
+    fn filter_exact_topk(table: &str, t: i32, q: &str, k: usize) -> Vec<i64> {
+        Spi::run("SET enable_indexscan = off").unwrap();
+        let ids = allowlist_pull(&format!(
+            "SELECT id FROM {table} WHERE tenant = {t} ORDER BY emb <=> {q}, id LIMIT {k}"
+        ));
+        Spi::run("RESET enable_indexscan").unwrap();
+        ids
+    }
+
+    /// The two result lists hold the same ids.  Compared as sets: the
+    /// indexed query cannot take an `, id` tie-breaker (the index orders by
+    /// distance only, so the planner would sort a btree scan instead), and
+    /// the `vec` generator has no exact distance ties in the top-10 here.
+    fn assert_same_ids(got: &[i64], want: &[i64], what: &str) {
+        let mut g = got.to_vec();
+        let mut w = want.to_vec();
+        g.sort_unstable();
+        w.sort_unstable();
+        assert_eq!(g, w, "{what}: got {got:?}, want {want:?}");
+    }
+
+    fn filter_mode() -> (String, i64) {
+        Spi::connect(|c| {
+            let row = c
+                .select(
+                    "SELECT mode, matches FROM turbovec.last_filter_mode()",
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .first();
+            (
+                row.get::<String>(1).unwrap().unwrap(),
+                row.get::<i64>(2).unwrap().unwrap(),
+            )
+        })
+    }
+
+    /// A filter on a flat index returns only matching rows, and exactly the
+    /// heap's filtered top-10 when the matches fit the candidate window
+    /// (exact path).  With the default window (32 < the 100 matches) the
+    /// kernel scores only matching slots (masked path).  Fails before
+    /// 2.17.0: the two-column CREATE INDEX itself errors (amcanmulticol was
+    /// false).
+    #[pg_test]
+    fn filter_column_flat_returns_exact_filtered_topk() {
+        use_turbovec();
+        filter_make_corpus("fc_flat");
+        Spi::run(
+            "CREATE INDEX fc_flat_idx ON fc_flat \
+             USING turbovec (emb vec_cosine_ops, tenant) WITH (bit_width = 4)",
+        )
+        .unwrap();
+        let q = "(SELECT emb FROM fc_flat WHERE id = 1234)";
+        let want = filter_exact_topk("fc_flat", 7, q, 10);
+        Spi::run("SET enable_seqscan = off").unwrap();
+        Spi::run("SET enable_bitmapscan = off").unwrap();
+        // search_k covers the 100 matches: the exact path.
+        Spi::run("SET turbovec.search_k = 128").unwrap();
+        crate::cache::invalidate_all();
+        let got = allowlist_pull(&format!(
+            "SELECT id FROM fc_flat WHERE tenant = 7 ORDER BY emb <=> {q} LIMIT 10"
+        ));
+        assert_eq!(filter_mode(), ("exact".to_string(), 100));
+        assert_same_ids(
+            &got,
+            &want,
+            "exact path must return the true filtered top-10",
+        );
+        // A window and budget below the 100 matches: the masked path still
+        // returns only tenant 7, ten of them.
+        Spi::run("RESET turbovec.search_k").unwrap();
+        Spi::run("SET turbovec.filter_exact_max = 0").unwrap();
+        let got = allowlist_pull(&format!(
+            "SELECT id FROM fc_flat WHERE tenant = 7 ORDER BY emb <=> {q} LIMIT 10"
+        ));
+        assert_eq!(filter_mode().0, "masked");
+        assert_eq!(got.len(), 10, "masked path returned {got:?}");
+        for id in &got {
+            assert_eq!(id % 40, 7, "id {id} is not tenant 7");
+        }
+        assert_distinct_ids(&got);
+        Spi::run("RESET turbovec.filter_exact_max").unwrap();
+    }
+
+    /// IVF with a filter whose rows are spread over every cell: without the
+    /// filter column, the default 2 probes of 64 cells hold ~3 of tenant 7's
+    /// 100 rows, so a post-filtered top-10 comes back short.  With it, the
+    /// exact path probes every cell and returns the true filtered top-10.
+    #[pg_test]
+    fn filter_column_ivf_reaches_matches_in_unprobed_cells() {
+        use_turbovec();
+        filter_make_corpus("fc_ivf");
+        Spi::run(
+            "CREATE INDEX fc_ivf_idx ON fc_ivf \
+             USING turbovec (emb vec_cosine_ops, tenant) WITH (bit_width = 4, lists = 64)",
+        )
+        .unwrap();
+        let q = "(SELECT emb FROM fc_ivf WHERE id = 1234)";
+        let want = filter_exact_topk("fc_ivf", 7, q, 10);
+        Spi::run("SET enable_seqscan = off").unwrap();
+        Spi::run("SET enable_bitmapscan = off").unwrap();
+        Spi::run("SET turbovec.out_of_core = off").unwrap();
+        Spi::run("SET turbovec.probes = 2").unwrap();
+        Spi::run("SET turbovec.search_k = 128").unwrap();
+        crate::cache::invalidate_all();
+        let got = allowlist_pull(&format!(
+            "SELECT id FROM fc_ivf WHERE tenant = 7 ORDER BY emb <=> {q} LIMIT 10"
+        ));
+        assert_eq!(filter_mode(), ("exact".to_string(), 100));
+        assert_same_ids(
+            &got,
+            &want,
+            "IVF exact path must return the true filtered top-10",
+        );
+        Spi::run("RESET turbovec.probes").unwrap();
+        Spi::run("RESET turbovec.search_k").unwrap();
+        Spi::run("RESET turbovec.out_of_core").unwrap();
+    }
+
+    /// `col = NULL` matches nothing; a value with no rows matches nothing;
+    /// with no btree on the column the scan post-filters (correct rows,
+    /// `postfilter` mode) instead of failing.
+    #[pg_test]
+    fn filter_column_empty_and_no_btree_fallbacks() {
+        use_turbovec();
+        filter_make_corpus("fc_fb");
+        Spi::run(
+            "CREATE INDEX fc_fb_idx ON fc_fb \
+             USING turbovec (emb vec_cosine_ops, tenant) WITH (bit_width = 4)",
+        )
+        .unwrap();
+        Spi::run("SET enable_seqscan = off").unwrap();
+        Spi::run("SET enable_bitmapscan = off").unwrap();
+        // One estimated row makes btree + Sort the cheaper (and correct)
+        // plan; disable the Sort so the filtered turbovec scan is tested.
+        Spi::run("SET enable_sort = off").unwrap();
+        let q = "(SELECT emb FROM fc_fb WHERE id = 1234)";
+        let none = allowlist_pull(&format!(
+            "SELECT id FROM fc_fb WHERE tenant = 999 ORDER BY emb <=> {q} LIMIT 10"
+        ));
+        assert!(none.is_empty(), "tenant 999 has no rows, got {none:?}");
+        assert_eq!(filter_mode().0, "empty");
+        Spi::run("DROP INDEX fc_fb_tenant").unwrap();
+        Spi::run("SET turbovec.search_k = 4000").unwrap();
+        crate::cache::invalidate_all();
+        let got = allowlist_pull(&format!(
+            "SELECT id FROM fc_fb WHERE tenant = 7 ORDER BY emb <=> {q} LIMIT 10"
+        ));
+        assert_eq!(filter_mode().0, "postfilter");
+        assert_eq!(got.len(), 10);
+        for id in &got {
+            assert_eq!(id % 40, 7, "id {id} is not tenant 7");
+        }
+        Spi::run("RESET turbovec.search_k").unwrap();
+        Spi::run("RESET enable_sort").unwrap();
+    }
+
+    /// This transaction's own uncommitted rows are visible to the btree
+    /// lookup and are scored from the dirty (Mutable) copy, over exactly the
+    /// filter's matches (`ScanHandle::search_allowed_ids`).  The ten new
+    /// tenant-77 rows are copies of rows FAR from the query, so a wide
+    /// unfiltered search post-filtered by tenant would not reach them; only
+    /// the restricted search returns all ten.
+    #[pg_test]
+    fn filter_column_sees_own_uncommitted_insert() {
+        use_turbovec();
+        filter_make_corpus("fc_own");
+        Spi::run(
+            "CREATE INDEX fc_own_idx ON fc_own \
+             USING turbovec (emb vec_cosine_ops, tenant) WITH (bit_width = 4)",
+        )
+        .unwrap();
+        // Rows 2001..2010 sit at the far side of the sin() curve from 1234.
+        Spi::run(
+            "INSERT INTO fc_own SELECT 9000 + id - 2000, 77, emb FROM fc_own \
+             WHERE id BETWEEN 2001 AND 2010",
+        )
+        .unwrap();
+        Spi::run("SET enable_seqscan = off").unwrap();
+        Spi::run("SET enable_bitmapscan = off").unwrap();
+        Spi::run("SET enable_sort = off").unwrap();
+        let q = "(SELECT emb FROM fc_own WHERE id = 1234)";
+        let got = allowlist_pull(&format!(
+            "SELECT id FROM fc_own WHERE tenant = 77 ORDER BY emb <=> {q} LIMIT 10"
+        ));
+        let mut sorted = got.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            (9001..=9010).collect::<Vec<i64>>(),
+            "all ten uncommitted tenant-77 rows, got {got:?}"
+        );
+        assert_eq!(filter_mode(), ("exact".to_string(), 10));
+        Spi::run("RESET enable_sort").unwrap();
+    }
+
+    /// The executor rechecks `col = v` on every row the filtered scan returns
+    /// (`xs_recheck`).  With no btree the scan cannot narrow, so every
+    /// tenant's rows reach the executor as candidates; only the recheck
+    /// keeps the result to tenant 7.  Fails if `xs_recheck` is left false.
+    #[pg_test]
+    fn filter_column_rechecks_the_qual() {
+        use_turbovec();
+        filter_make_corpus("fc_rc");
+        Spi::run(
+            "CREATE INDEX fc_rc_idx ON fc_rc \
+             USING turbovec (emb vec_cosine_ops, tenant) WITH (bit_width = 4)",
+        )
+        .unwrap();
+        Spi::run("SET enable_seqscan = off").unwrap();
+        Spi::run("SET enable_bitmapscan = off").unwrap();
+        Spi::run("SET enable_sort = off").unwrap();
+        Spi::run("DROP INDEX fc_rc_tenant").unwrap();
+        // No btree: the scan post-filters over the whole index, so every
+        // tenant's rows reach the executor and only the recheck removes them.
+        Spi::run("SET turbovec.search_k = 4000").unwrap();
+        crate::cache::invalidate_all();
+        let q = "(SELECT emb FROM fc_rc WHERE id = 1207)";
+        let got = allowlist_pull(&format!(
+            "SELECT id FROM fc_rc WHERE tenant = 7 ORDER BY emb <=> {q} LIMIT 10"
+        ));
+        assert_eq!(filter_mode().0, "postfilter");
+        assert_eq!(got.len(), 10);
+        for id in &got {
+            assert_eq!(
+                id % 40,
+                7,
+                "id {id} is not tenant 7: the qual was not rechecked"
+            );
+        }
+        Spi::run("RESET turbovec.search_k").unwrap();
+        Spi::run("RESET enable_sort").unwrap();
+    }
+
+    /// A btree that cannot list every visible match must never be used as
+    /// the match source: a partial btree (its predicate filled lazily in the
+    /// relcache, so check it after the entry was rebuilt) and a btree under a
+    /// different collation.  Either would narrow the set and silently drop
+    /// rows; the scan must post-filter instead and still return them.
+    #[pg_test]
+    fn filter_column_ignores_partial_and_other_collation_btrees() {
+        use_turbovec();
+        Spi::run("CREATE TABLE fc_pb (id bigint, tag text, emb vector)").unwrap();
+        Spi::run(
+            "INSERT INTO fc_pb SELECT g, CASE WHEN g % 2 = 0 THEN 'a' ELSE 'A' END, \
+             ('[' || array_to_string(array(SELECT sin(g::float8 / 50.0 + s::float8)::float8 \
+             FROM generate_series(1, 16) s), ',') || ']')::vector FROM generate_series(1, 400) g",
+        )
+        .unwrap();
+        Spi::run(
+            "CREATE INDEX fc_pb_idx ON fc_pb USING turbovec (emb vec_cosine_ops, tag) WITH (bit_width = 4)",
+        )
+        .unwrap();
+        // Only a PARTIAL btree on tag: it holds ids <= 10 only.
+        Spi::run("CREATE INDEX fc_pb_part ON fc_pb (tag) WHERE id <= 10").unwrap();
+        Spi::run("SET enable_seqscan = off").unwrap();
+        Spi::run("SET enable_bitmapscan = off").unwrap();
+        Spi::run("SET enable_sort = off").unwrap();
+        Spi::run("SET turbovec.search_k = 400").unwrap();
+        crate::cache::invalidate_all();
+        let n = |sql: &str| allowlist_pull(sql).len();
+        let q = "(SELECT emb FROM fc_pb WHERE id = 200)";
+        let got = n(&format!(
+            "SELECT id FROM fc_pb WHERE tag = 'a' ORDER BY emb <=> {q} LIMIT 50"
+        ));
+        assert_eq!(got, 50, "a partial btree narrowed the matches");
+        assert_eq!(filter_mode().0, "postfilter");
+        // A full btree under the "C" collation, the query under the default:
+        // with a deterministic collation the two agree on equality, so this
+        // one is usable only when the collations match.  Query with an
+        // explicit COLLATE "C" to make the key's collation match the btree.
+        Spi::run("DROP INDEX fc_pb_part").unwrap();
+        Spi::run("CREATE INDEX fc_pb_c ON fc_pb (tag COLLATE \"C\")").unwrap();
+        let got = n(&format!(
+            "SELECT id FROM fc_pb WHERE tag = 'a' ORDER BY emb <=> {q} LIMIT 50"
+        ));
+        assert_eq!(got, 50);
+        Spi::run("RESET turbovec.search_k").unwrap();
+        Spi::run("RESET enable_sort").unwrap();
+    }
+
+    /// `bigint_col = 5` is `=(int8, int4)`: the integer filter opclasses share
+    /// one family with the cross-type operators, so it is an index key.
+    #[pg_test]
+    fn filter_column_accepts_cross_type_integer_keys() {
+        use_turbovec();
+        Spi::run("CREATE TABLE fc_x (id bigint, tenant bigint, emb vector)").unwrap();
+        Spi::run(
+            "INSERT INTO fc_x SELECT g, g % 40, ('[' || array_to_string(array(\
+             SELECT sin(g::float8 / 50.0 + s::float8)::float8 FROM generate_series(1, 16) s), \
+             ',') || ']')::vector FROM generate_series(1, 4000) g",
+        )
+        .unwrap();
+        Spi::run("CREATE INDEX ON fc_x (tenant)").unwrap();
+        Spi::run(
+            "CREATE INDEX fc_x_idx ON fc_x USING turbovec (emb vec_cosine_ops, tenant) WITH (bit_width = 4)",
+        )
+        .unwrap();
+        Spi::run("ANALYZE fc_x").unwrap();
+        Spi::run("SET enable_seqscan = off").unwrap();
+        Spi::run("SET enable_bitmapscan = off").unwrap();
+        Spi::run("SET enable_sort = off").unwrap();
+        let got = allowlist_pull(
+            "SELECT id FROM fc_x WHERE tenant = 7 ORDER BY emb <=> \
+             (SELECT emb FROM fc_x WHERE id = 1234) LIMIT 10",
+        );
+        assert_eq!(got.len(), 10);
+        assert_eq!(filter_mode(), ("exact".to_string(), 100));
+        Spi::run("RESET enable_sort").unwrap();
+    }
+
+    /// With a filter column, `WHERE col = v` alone (no ORDER BY) is an index
+    /// clause.  PG 18+ counts disabled plan nodes, so with `enable_seqscan =
+    /// off` and no btree the planner picks the turbovec index for it (its
+    /// disable_cost no longer loses to a disabled seq scan).  The scan must
+    /// refuse rather than return an empty result while 100 rows match: before
+    /// the guard this returned 0.
+    #[pg_test]
+    #[cfg(any(feature = "pg18", feature = "pg19"))]
+    #[should_panic(expected = "can serve its filter column only together with ORDER BY")]
+    fn filter_column_without_order_by_refuses_instead_of_returning_nothing() {
+        use_turbovec();
+        filter_make_corpus("fc_nob");
+        Spi::run("CREATE INDEX fc_nob_idx ON fc_nob USING turbovec (emb vec_cosine_ops, tenant)")
+            .unwrap();
+        Spi::run("DROP INDEX fc_nob_tenant").unwrap();
+        Spi::run("SET enable_seqscan = off").unwrap();
+        let n = Spi::get_one::<i64>("SELECT count(*) FROM fc_nob WHERE tenant = 7").unwrap();
+        // Not the expected message, so the should_panic check fails here.
+        panic!("the turbovec scan returned a count of {n:?} instead of refusing");
+    }
+
+    /// Shapes the filtered scan does not serve are refused at CREATE INDEX.
+    #[pg_test]
+    #[should_panic(expected = "at most one filter column may follow the vector column")]
+    fn filter_column_rejects_unsupported_shapes() {
+        use_turbovec();
+        Spi::run("CREATE TABLE fc_bad (id bigint, a int, b int, emb vector)").unwrap();
+        Spi::run("CREATE INDEX ON fc_bad USING turbovec (emb vec_cosine_ops, a, b)").unwrap();
+    }
+
+    /// The filter opclasses are DEFAULT for plain types, so `USING turbovec
+    /// (tenant)` must be refused at build time: the build decodes column 1 as
+    /// a vector, and an int4 datum there is a pointer dereference of a small
+    /// integer (a backend crash).
+    #[pg_test]
+    #[should_panic(expected = "the first column must be the vector column")]
+    fn filter_column_refuses_a_non_vector_first_column() {
+        use_turbovec();
+        filter_make_corpus("fc_nv");
+        Spi::run("CREATE INDEX ON fc_nv USING turbovec (tenant)").unwrap();
+    }
+
+    /// A second VECTOR column would let `ORDER BY` on it use this index,
+    /// which ranks by column 1 only: silently wrong results.  Refused.
+    #[pg_test]
+    #[should_panic(expected = "the second column must be a filter column")]
+    fn filter_column_refuses_a_second_vector_column() {
+        use_turbovec();
+        Spi::run("CREATE TABLE fc_2v (id bigint, a vector, b vector)").unwrap();
+        Spi::run("CREATE INDEX ON fc_2v USING turbovec (a vec_cosine_ops, b vec_cosine_ops)")
+            .unwrap();
+    }
+
+    #[test]
+    fn filtered_search_shape_policy() {
+        use crate::index::filter::FilterMode;
+        use crate::index::scan::filtered_search_shape_for_test as shape;
+        // Matches fit the window: exact, k = matches, every cell.
+        assert_eq!(
+            shape(20, 10_000, 32, 16, 0),
+            (FilterMode::Exact, 20, usize::MAX)
+        );
+        // ... or the exact budget: still exact.
+        assert_eq!(
+            shape(900, 100_000, 32, 16, 1024),
+            (FilterMode::Exact, 900, usize::MAX)
+        );
+        // 1% selectivity past the budget: probes scale by 100; k stays at
+        // the window because the budget (0) caps it.
+        assert_eq!(
+            shape(100, 10_000, 32, 16, 0),
+            (FilterMode::Masked, 32, 1600)
+        );
+        // 10% past the budget: k scales by 10 up to the 1024 budget.
+        assert_eq!(
+            shape(20_000, 200_000, 32, 16, 1024),
+            (FilterMode::Masked, 320, 160)
+        );
+        assert_eq!(
+            shape(5_000, 200_000, 32, 16, 1024),
+            (FilterMode::Masked, 1024, 640)
+        );
+        // Everything matches: probes and k unchanged.
+        assert_eq!(
+            shape(10_000, 10_000, 32, 16, 1024),
+            (FilterMode::Masked, 32, 16)
+        );
     }
 
     // ---- Phase C operator-path allowlist (turbovec.allowlist) ----

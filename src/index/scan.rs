@@ -221,6 +221,11 @@ pub(crate) struct ScanOpaque {
     /// for every (re)built mask, so the slot-bool build is the only
     /// per-search cost and only when an allowlist is active.
     allow: Option<HashSet<u64>>,
+    /// v2.17.0: the filter-column key from `amrescan` (`filter.rs`), or
+    /// `None` when the query has no `WHERE col = v` on the filter column.
+    /// Resolved to a TID set on the first `amgettuple` and merged into
+    /// `allow`.
+    filter: Option<crate::index::filter::FilterKey>,
 }
 
 /// IVF coarse-search state cached across an iterative scan so a
@@ -394,6 +399,7 @@ pub(crate) unsafe extern "C-unwind" fn ambeginscan(
             emitted: HashSet::new(),
             ivf: None,
             allow: None,
+            filter: None,
             flat_tombstones: Vec::new(),
         },
     );
@@ -414,8 +420,8 @@ pub(crate) unsafe extern "C-unwind" fn amrescan(
 ) {
     if !keys.is_null() && nkeys > 0 {
         // Copy scan keys into the IndexScanDesc's pre-allocated slot.
-        // We don't use them (turbovec is order-by-only), but the
-        // executor expects them to be present and consistent.
+        // Keys on attribute 2 are the filter column (`filter.rs`); the
+        // vector column has no search operator, so it never has keys.
         //
         // NB: `copy_nonoverlapping::<T>(src, dst, count)` takes `count`
         // in **elements of T**, not bytes. Passing
@@ -439,12 +445,34 @@ pub(crate) unsafe extern "C-unwind" fn amrescan(
     if opaque.is_null() {
         error!("turbovec amrescan: opaque is null");
     }
+    (*opaque).filter = if keys.is_null() {
+        None
+    } else {
+        crate::index::filter::decode_keys((*scan).indexRelation, keys, nkeys)
+    };
+    if (*opaque).filter.is_none() {
+        crate::index::filter::record_unfiltered();
+    }
 
     // If the planner chose us without an ORDER BY operator (e.g. a
     // count(*) over an indexed column), produce an empty result
     // rather than ERROR. The executor falls through to whatever else
     // can satisfy the query; fetched=true on entry to amgettuple
     // short-circuits to an immediate `false` return.
+    //
+    // v2.17.0: with a filter column, `WHERE col = v` alone is an index
+    // clause, so the planner can build such a path (costed at
+    // disable_cost, it wins only when every alternative is disabled, e.g.
+    // `enable_seqscan = off` on PG 18+, where disabled nodes are counted).
+    // An empty result would then be WRONG: the rows exist.  Refuse instead.
+    if (norderbys < 1 || orderbys.is_null()) && (*opaque).filter.is_some() {
+        ereport!(
+            PgLogLevel::ERROR,
+            PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
+            "a turbovec index can serve its filter column only together with ORDER BY on the vector column",
+            "Create a btree index on the filter column, or re-enable the plan types you disabled (e.g. enable_seqscan)."
+        );
+    }
     if norderbys < 1 || orderbys.is_null() {
         (*opaque).query.clear();
         (*opaque).results.clear();
@@ -784,6 +812,26 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
         // ONCE per scan (not per refill). None = unfiltered hot path.
         (*opaque).allow = parse_allowlist();
 
+        // v2.17.0 filter column: resolve `WHERE col = v` to its heap TIDs
+        // and narrow the search to them (see `filter.rs`).  `k` and the
+        // probe count are widened so the scan keeps as many qualifying
+        // candidates as an unfiltered scan would.
+        let mut probes = crate::guc::PROBES.get().max(1) as usize;
+        let mut k = k;
+        if let Some(key) = (*opaque).filter {
+            match apply_filter(scan, opaque, key, n_live, k, probes) {
+                FilterPlan::Empty => {
+                    (*opaque).fetched = true;
+                    return false;
+                }
+                FilterPlan::Search { k: fk, probes: fp } => {
+                    k = fk;
+                    k_used = fk;
+                    probes = fp;
+                }
+            }
+        }
+
         // IVF-2: if this is an IVF index (has_ivf() == true, i.e.
         // lists > 0 AND the v4 cell metadata is present — NOT a
         // vacuum-degraded index, which blanks those fields), do the
@@ -824,6 +872,7 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
                 k,
                 n_live,
                 (*opaque).allow.as_ref(),
+                probes,
             );
             match ivf_results {
                 Some((ctx, scores, ids)) => {
@@ -945,7 +994,11 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
     // `turbovec.knn()` instead; see docs/FILTERING.md and the
     // `knn_scan_ctid_projection_upstream_limitation` test.
     (*scan).xs_recheckorderby = true;
-    (*scan).xs_recheck = false;
+    // A filter-column key (`filter.rs`) is an index qual, which the executor
+    // only re-evaluates when the AM asks.  The candidates may not satisfy it
+    // (post-filter fallback, dead btree entries whose TID now holds another
+    // row), so every filtered row is rechecked against the heap tuple.
+    (*scan).xs_recheck = (*opaque).filter.is_some();
     true
 }
 
@@ -1386,6 +1439,7 @@ unsafe fn ivf_setup_and_search(
     k: usize,
     n_live: usize,
     allow: Option<&HashSet<u64>>,
+    probes: usize,
 ) -> Option<(IvfScanCtx, Vec<f32>, Vec<u64>)> {
     // Phase B-1/B-2: out-of-core cell-scoped path. The handle owns
     // the cached centroids / directory / rotation / codebook + the
@@ -1395,7 +1449,7 @@ unsafe fn ivf_setup_and_search(
     // ranking over the same codes (just gathered into a compact
     // buffer instead of masked in place).
     if let Some(ooc) = arc.ooc() {
-        return ivf_setup_and_search_ooc(scan, &ooc, query, k, allow);
+        return ivf_setup_and_search_ooc(scan, &ooc, query, k, allow, probes);
     }
 
     let meta = relfile::read_meta((*scan).indexRelation)?;
@@ -1484,7 +1538,7 @@ unsafe fn ivf_setup_and_search(
     } else {
         crate::index::ivf::rotate_query(&rotation, &unit, dim)
     };
-    let probes = (crate::guc::PROBES.get() as usize).clamp(1, lists);
+    let probes = probes.clamp(1, lists);
     let probed = crate::index::ivf::coarse_probe(&centroids, lists, dim, &q_rot, probes);
 
     // Build the slot mask for the probed cells and run the
@@ -1536,6 +1590,7 @@ unsafe fn ivf_setup_and_search_ooc(
     query: &[f32],
     k: usize,
     allow: Option<&HashSet<u64>>,
+    probes: usize,
 ) -> Option<(IvfScanCtx, Vec<f32>, Vec<u64>)> {
     let meta = relfile::read_meta((*scan).indexRelation)?;
     let lists = ooc.lists();
@@ -1546,7 +1601,7 @@ unsafe fn ivf_setup_and_search_ooc(
     // cells — IDENTICAL to the whole-load path (same coarse_probe,
     // same centroids, same rotation) so results match.
     let unit = kernels::normalise_to_vec(query);
-    let probes = (crate::guc::PROBES.get() as usize).clamp(1, lists);
+    let probes = probes.clamp(1, lists);
     let probed = ooc.coarse_probe_cells(&unit, probes);
 
     // Phase C: the allowlist is masked INSIDE search_ooc (it builds a
@@ -1614,6 +1669,125 @@ fn apply_allowlist(mask: &mut [bool], arc: &cache::ScanHandle, allow: Option<&Ha
     for (m, a) in mask.iter_mut().zip(allow_slot.iter()) {
         *m = *m && *a;
     }
+}
+
+/// What the filtered first search should do (see [`apply_filter`]).
+enum FilterPlan {
+    /// Nothing can match: return no rows.
+    Empty,
+    /// Search with this candidate count and IVF probe count.
+    Search { k: usize, probes: usize },
+}
+
+/// Resolve the scan's filter key to heap TIDs, merge them into the scan's
+/// allow set, and pick the first search's `k` and IVF probe count.
+///
+/// * No usable btree (or more than `turbovec.filter_max_matches` rows): keep
+///   `k` and `probes`; the executor rechecks the qual, i.e. post-filters.
+/// * The match set fits the candidate window or `turbovec.filter_exact_max`:
+///   score ALL of it.  Every match is a candidate and the executor reranks
+///   exactly, so the top-k is exact (recall 1.0).  IVF probes every cell so
+///   no match is out of reach.
+/// * Otherwise: the kernel scores only matching slots, so an unfiltered
+///   scan's `probes` cells would hold `selectivity` times fewer
+///   candidates.  Scale `probes` and the candidate window by
+///   `1 / selectivity` (probes capped at `lists`, the window at the matches
+///   and at `turbovec.filter_exact_max`), so the scan draws its candidates
+///   from about as many qualifying rows as an unfiltered scan draws from
+///   the whole index.
+///
+/// # Safety
+/// `scan` and `opaque` are this scan's live descriptor and state.
+unsafe fn apply_filter(
+    scan: pg_sys::IndexScanDesc,
+    opaque: *mut ScanOpaque,
+    key: crate::index::filter::FilterKey,
+    n_live: usize,
+    k: usize,
+    probes: usize,
+) -> FilterPlan {
+    use crate::index::filter::{FilterMode, FilterReport, collect_matches, record};
+
+    let cap = (crate::guc::FILTER_MAX_MATCHES.get().max(1)) as usize;
+    let snapshot = (*scan).xs_snapshot;
+    let Some(matches) = collect_matches((*scan).indexRelation, key, snapshot, cap) else {
+        record(FilterReport {
+            mode: FilterMode::PostFilter,
+            matches: 0,
+            probes: probes as u64,
+        });
+        return FilterPlan::Search { k, probes };
+    };
+    // Intersect with a `turbovec.allowlist` the session also set.
+    let allow = match (*opaque).allow.take() {
+        Some(guc) => matches.intersection(&guc).copied().collect(),
+        None => matches,
+    };
+    let n_match = allow.len();
+    if n_match == 0 {
+        record(FilterReport {
+            mode: FilterMode::Empty,
+            matches: 0,
+            probes: 0,
+        });
+        return FilterPlan::Empty;
+    }
+    (*opaque).allow = Some(allow);
+    let exact_max = crate::guc::FILTER_EXACT_MAX.get().max(0) as usize;
+    let (mode, k, probes) = filtered_search_shape(n_match, n_live, k, probes, exact_max);
+    record(FilterReport {
+        mode,
+        matches: n_match as u64,
+        // `usize::MAX` means every cell; report it as 0 ("all").
+        probes: if probes == usize::MAX {
+            0
+        } else {
+            probes as u64
+        },
+    });
+    FilterPlan::Search { k, probes }
+}
+
+/// The `(mode, k, probes)` a filtered first search uses for `n_match`
+/// qualifying rows out of `n_live`.  Pure, so the policy is unit-tested.
+/// `probes` is clamped to the index's `lists` later, where that is known;
+/// `usize::MAX` means "every cell".
+fn filtered_search_shape(
+    n_match: usize,
+    n_live: usize,
+    k: usize,
+    probes: usize,
+    exact_max: usize,
+) -> (crate::index::filter::FilterMode, usize, usize) {
+    use crate::index::filter::FilterMode;
+    // Score every match when they fit the candidate window or the
+    // `turbovec.filter_exact_max` budget: the executor then reranks all of
+    // them exactly, so the top-k is exact (recall 1.0).  Past it, rerank
+    // cost would grow with the match count, so mask and widen instead.
+    if n_match <= k.max(exact_max) {
+        return (FilterMode::Exact, n_match, usize::MAX);
+    }
+    // Masked: the kernel scores only matching slots, so widen both axes by
+    // 1/selectivity.  Probes, so the scan reaches as many matching rows as
+    // an unfiltered scan would; and `k`, the candidate count among them,
+    // which an unfiltered scan's `k` would have drawn from `scale` times as
+    // many rows.  Measured on 200k x 64-d IVF: at 10% selectivity a 32-row
+    // window recalled 0.754 of the filtered top-10, 256 rows 0.976.
+    // `k` is capped at the matches and at `exact_max` (the rerank budget).
+    let scale = n_live.max(1).div_ceil(n_match.max(1));
+    let k = k.saturating_mul(scale).min(n_match).min(exact_max.max(k));
+    (FilterMode::Masked, k, probes.saturating_mul(scale))
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+pub(crate) fn filtered_search_shape_for_test(
+    n_match: usize,
+    n_live: usize,
+    k: usize,
+    probes: usize,
+    exact_max: usize,
+) -> (crate::index::filter::FilterMode, usize, usize) {
+    filtered_search_shape(n_match, n_live, k, probes, exact_max)
 }
 
 /// Parse the `turbovec.allowlist` GUC (a CSV of heap TIDs) into a
@@ -1746,7 +1920,13 @@ fn flat_search(
             return res;
         }
     }
-    // Mutable / Ooc fallback: search wide, then post-filter by the
+    // Mutable: this transaction's own copy, searched over exactly the
+    // allowed ids, so a selective set is not starved by unfiltered
+    // neighbours ranking ahead of it.
+    if let Some(res) = arc.search_allowed_ids(query, k, set) {
+        return res;
+    }
+    // Ooc fallback: search wide, then post-filter by the
     // allowlist. Widen so allowed neighbours ranked behind non-allowed
     // ids still surface (cap at the live corpus).
     let n = arc.len();

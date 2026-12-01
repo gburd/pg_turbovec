@@ -47,6 +47,18 @@ pg_turbovec's positioning docs make against HNSW.
    me" is more ergonomic and is the feature most likely to win a head-to-head on
    the filtered workloads both target.  **This is the gap worth closing.**
 
+   **Closed in pg_turbovec 2.17.0** with a different mechanism (see
+   `docs/FILTERING.md` § 2.5).  The index names one filter column
+   (`USING turbovec (emb, tenant_id)`), but the value is looked up in a btree
+   on that column at scan time rather than stored beside each code, so no
+   relfile writer or VACUUM path changed.  The strategy is chosen from the
+   EXACT match count, not an estimate: every match is scored and reranked
+   exactly up to `turbovec.filter_exact_max` rows (pg_pinecone's mode L),
+   and above that the match set masks the kernel and IVF probes widen by
+   1/selectivity (its mode H).  Measured on 200k x 64-d IVF: recall@10
+   1.000 / 1.000 / 0.994 at 0.1% / 1% / 10%, against 0.002 / 0.030 / 0.270
+   post-filtered.  Still not compared head-to-head with pg_pinecone.
+
 2. **A three-engine escape hatch under one SQL surface.**  `native` (its own
    in-Postgres IVF/RaBitQ), `pgvector` (search an existing HNSW), and `remote`
    (offload to Pinecone's managed service), switched with
@@ -109,9 +121,7 @@ and report it honestly.
 - **Do not chase the managed/remote/embed/rerank features.**  Those are
   Pinecone's paid funnel and off pg_turbovec's self-contained mission.
 - **Treat in-index, selectivity-adaptive filtering as the priority gap.**
-  pg_pinecone's "one filter column stored beside the code, strategy chosen by
-  measured selectivity" is a concrete, ergonomic design we can learn from for
-  pg_turbovec's own filtering path.  Scope it as its own piece of work.
+  Done in 2.17.0 (above).
 - **Lead with PG 13-19 coverage, the precision knob, and the self-contained,
   corruption-hardened story** in any positioning.  Those are real, current
   advantages.

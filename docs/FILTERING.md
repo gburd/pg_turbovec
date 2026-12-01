@@ -21,8 +21,18 @@ selective `WHERE`.** The decision matrix in § 5 makes this precise.
 
 ## TL;DR decision matrix
 
+> **v2.17.0: the filter column is now the default answer for `WHERE col = v`.**
+> `CREATE INDEX ... USING turbovec (emb vec_cosine_ops, tenant_id)` plus a
+> plain btree on `tenant_id` makes the ordinary `WHERE tenant_id = $1 ORDER BY
+> emb <=> $2 LIMIT k` query exact for selective filters and high-recall for
+> broad ones, on flat and IVF indexes, with no caller plumbing.  See
+> [section 2.5](#25-filter-column-v2170).  The rest of this guide covers the
+> cases it does not: ranges, `IN` lists, several predicates, and computed id
+> sets.
+
 | Filter shape | Selectivity | Corpus | Use |
 |---|---|---|---|
+| `col = v` on one column | any | any | **Filter column** (§ 2.5) |
 | Known/enumerable value (tenant, category) | any | any | **Partial index** (§ 2) |
 | Computed per query, an id set | **selective** (≤ ~5-10%) | flat-friendly (≤ ~1M) | **`knn(..., allowed)`** (§ 3) or **`SET turbovec.allowlist`** on the `ORDER BY` path (§ 3.5) |
 | Computed per query, an id set | **selective** | IVF (large) | **`SET turbovec.allowlist`** — in-kernel block-skip scoped to probed cells ∧ the id set (§ 3.5) |
@@ -86,6 +96,103 @@ need thousands of partial indexes -- don't. Use § 3 or § 4 instead.
 roughly `f x` the size and `f x` the scan cost of the full index.
 This is the cheapest option when it applies because the filter is
 "baked in" -- zero per-query filtering work.
+
+---
+
+## 2.5. Filter column (v2.17.0)
+
+A turbovec index may name **one plain column after the vector column**.  The
+planner then hands the query's `col = v` to the index as an index condition,
+and the scan narrows the vector search to the rows that match.
+
+```sql
+CREATE INDEX items_emb ON items USING turbovec (embedding vec_cosine_ops, tenant_id)
+    WITH (lists = 1000);
+CREATE INDEX items_tenant ON items (tenant_id);    -- required: the matches come from here
+
+SELECT id FROM items
+WHERE  tenant_id = $1
+ORDER  BY embedding <=> $2
+LIMIT  10;
+```
+
+```
+ Limit
+   ->  Index Scan using items_emb on items
+         Index Cond: (tenant_id = $1)
+         Order By: (embedding <=> $2)
+```
+
+**How it works.**  The filter value is not stored in the turbovec index.  On
+the first `amgettuple` the scan looks the matching heap rows up in a plain
+btree on the column, under the query's own snapshot, and then:
+
+- **Up to `turbovec.filter_exact_max` matches (default 1024), or no more than
+  the candidate window:** every match is scored and the executor reranks them
+  all exactly, so the filtered top-k is **exact** (recall 1.0).  IVF probes
+  every cell, so a match in a cell far from the query is never missed.
+- **More matches:** the match set becomes the kernel's slot mask, so only
+  matching rows are scored, and both the IVF probe count and the candidate
+  window are widened by 1/selectivity (the candidate window up to
+  `turbovec.filter_exact_max`).  The scan therefore draws its candidates from
+  about as many matching rows as an unfiltered scan draws from the whole
+  index.
+
+The executor still rechecks `col = v` against every returned row, so the
+filter can only make results narrower and never wrong.  The lookup uses the
+query's snapshot, so the filter follows MVCC exactly like the heap: this
+transaction's own uncommitted rows are found, other sessions' uncommitted
+rows are not, and under READ COMMITTED a later statement sees rows committed
+meanwhile (`tests/e2e/06_filter_column.sh`).  Rows the btree still lists but
+the snapshot cannot see (dead, not yet vacuumed) count toward the match total
+until VACUUM, which only affects the exact/masked choice.
+
+**Measured** (EC2 c7i.8xlarge, PG 16, 200,000 x 64-d, IVF `lists = 256`,
+default `probes`/`search_k`, 50 queries, recall@10 against the exact filtered
+top-10; the filter is independent of vector position, the hard case):
+
+| selectivity | single-column index (post-filter) | filter column | mode |
+|---|---|---|---|
+| 0.1 % (200 rows) | 0.002 @ 12.3 ms | **1.000** @ 16.4 ms | exact |
+| 1 % (2,000 rows) | 0.030 @ 12.2 ms | **1.000** @ 18.3 ms | masked |
+| 10 % (20,000 rows) | 0.270 @ 12.1 ms | **0.994** @ 24.3 ms | masked |
+
+The single-column index answers quickly and wrongly: it ranks the whole
+index, keeps `search_k` candidates, and the executor throws away nearly all
+of them.  (`iterative_scan = relaxed_order` recovers some of that by
+refilling, at a much higher latency.)
+
+**Requirements and limits.**
+
+- The column must be a plain table column of type `int2`, `int4`, `int8`,
+  `text`, `uuid`, `bool`, or `date`, and there may be only one.  Expressions
+  and a second filter column are refused at `CREATE INDEX`.
+- A **btree whose first column is the filter column** must exist: valid, not
+  partial, no expression columns, using the same collation as the query, and
+  with the query's `=` in its operator family.  Without one the scan cannot
+  narrow: it falls back to post-filtering (correct rows, fewer of them) and
+  warns once per backend.  Integer columns accept cross-type literals
+  (`bigint_col = 5`).
+- Column 1 must be the vector column; a non-vector first column, or a second
+  vector column, is refused at `CREATE INDEX`.
+- The index serves the filter only together with `ORDER BY` on the vector
+  column.  A plain `WHERE col = v` should use the btree; if every other plan
+  type is disabled and the planner still picks the turbovec index, the scan
+  raises an error rather than return nothing.
+- Flat, IVF and 1-bit indexes only.  The ColBERT and (deprecated) graph kinds
+  refuse a filter column.
+- Equality only.  Ranges, `IN (...)` and several predicates still post-filter
+  or need `turbovec.allowlist` (§ 3.5).
+- A filter matching more than `turbovec.filter_max_matches` rows (default
+  1,000,000) is not collected; the scan post-filters, as for a missing btree.
+  At that breadth the filter removes little anyway.
+- When the planner estimates very few matches it may prefer the btree plus a
+  Sort over this index.  That plan is exact too (it reads every match).
+
+**Observability.**  `SELECT * FROM turbovec.last_filter_mode()` reports how
+this backend's last turbovec scan used its filter: `mode` (`none`, `empty`,
+`exact`, `masked`, `postfilter`), the btree `matches`, and the IVF `probes`
+it started from (0 = every cell).
 
 ---
 
@@ -477,6 +584,10 @@ Quick reflexes:
 ---
 
 ## 6. The honest limitation: no in-traversal pushdown on the AM path
+
+> **v2.17.0:** an equality filter on one column is now pushed into the scan
+> (§ 2.5).  This section still describes everything else: ranges, `IN`
+> lists, several predicates, and expressions.
 
 This is the genuine gap versus Qdrant (filterable HNSW) and
 VectorChord (prefilter). On the **index-AM `ORDER BY` path**,

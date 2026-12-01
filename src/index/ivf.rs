@@ -1171,17 +1171,44 @@ pub fn train_kmeans_with(
     dim: usize,
     trainer: Trainer,
 ) -> CoarseModel {
+    train_kmeans_cancellable(sample, n_sample, lists, dim, trainer, &|| false)
+        .expect("a stop predicate that never fires cannot stop training")
+}
+
+/// [`train_kmeans_with`] that stops early, returning `None`, once
+/// `should_stop` returns `true`.  Polled once per Lloyd iteration and once
+/// per e-means batch, so a cancel lands within one step instead of after
+/// the whole training (a 10M-row e-means build ran for 12+ minutes and
+/// ignored `pg_cancel_backend`, v2.16.3).  `should_stop` must not raise:
+/// it runs inside the build's rayon pool, where a PostgreSQL longjmp would
+/// be undefined behaviour.  The caller raises the error on its own thread.
+/// With a predicate that never fires the centroids are bit-identical to
+/// [`train_kmeans_with`].
+pub fn train_kmeans_cancellable(
+    sample: &[f32],
+    n_sample: usize,
+    lists: usize,
+    dim: usize,
+    trainer: Trainer,
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> Option<CoarseModel> {
     match trainer {
-        Trainer::Lloyd => train_kmeans_iters(sample, n_sample, lists, dim).0,
-        Trainer::Emeans { epochs } => {
-            let r =
-                turbovec::cluster::cluster_emeans(sample, n_sample, lists, dim, epochs, IVF_SEED);
-            CoarseModel {
-                centroids: r.centroids,
-                lists,
-                dim,
-            }
-        }
+        Trainer::Lloyd => train_kmeans_iters_cancellable(sample, n_sample, lists, dim, should_stop)
+            .map(|(m, _)| m),
+        Trainer::Emeans { epochs } => turbovec::cluster::cluster_emeans_cancellable(
+            sample,
+            n_sample,
+            lists,
+            dim,
+            epochs,
+            IVF_SEED,
+            should_stop,
+        )
+        .map(|r| CoarseModel {
+            centroids: r.centroids,
+            lists,
+            dim,
+        }),
     }
 }
 
@@ -1196,20 +1223,32 @@ fn train_kmeans_iters(
     lists: usize,
     dim: usize,
 ) -> (CoarseModel, usize) {
+    train_kmeans_iters_cancellable(sample, n_sample, lists, dim, &|| false)
+        .expect("a stop predicate that never fires cannot stop training")
+}
+
+/// [`train_kmeans_iters`], polling `should_stop` once per Lloyd iteration.
+fn train_kmeans_iters_cancellable(
+    sample: &[f32],
+    n_sample: usize,
+    lists: usize,
+    dim: usize,
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> Option<(CoarseModel, usize)> {
     assert!(lists > 0, "train_kmeans: lists must be > 0");
     assert!(dim > 0, "train_kmeans: dim must be > 0");
     debug_assert_eq!(sample.len(), n_sample * dim);
 
     let mut centroids = vec![0.0f32; lists * dim];
     if n_sample == 0 {
-        return (
+        return Some((
             CoarseModel {
                 centroids,
                 lists,
                 dim,
             },
             0,
-        );
+        ));
     }
 
     let mut rng = ChaCha8Rng::seed_from_u64(IVF_SEED);
@@ -1238,6 +1277,11 @@ fn train_kmeans_iters(
         });
     }
     for c in 1..lists {
+        // Seeding is O(lists * n_sample * dim), as costly as several Lloyd
+        // iterations at large `lists`; poll per seed so a cancel lands here.
+        if should_stop() {
+            return None;
+        }
         let total: f64 = d2.iter().map(|&x| x as f64).sum();
         let chosen = if total <= 0.0 {
             // All sample points coincide with chosen centroids (e.g.
@@ -1320,6 +1364,9 @@ fn train_kmeans_iters(
     let mut prev_centroids = vec![0.0f32; lists * dim];
     let mut iters_run = 0usize;
     for _iter in 0..KMEANS_ITERS {
+        if should_stop() {
+            return None;
+        }
         let __t_iter = std::time::Instant::now();
         iters_run += 1;
         // Snapshot centroids to measure end-of-iteration movement.
@@ -1536,14 +1583,14 @@ fn train_kmeans_iters(
         );
     }
 
-    (
+    Some((
         CoarseModel {
             centroids,
             lists,
             dim,
         },
         iters_run,
-    )
+    ))
 }
 
 /// Build the cell-contiguous permutation and directory from a

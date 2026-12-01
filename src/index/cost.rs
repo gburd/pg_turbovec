@@ -64,9 +64,40 @@ pub(crate) fn scan_cpu_cost(scored: f64, dim: i32, bit_width: i32, cpu_operator_
     scored * work_per_vec * cpu_operator_cost
 }
 
+/// How many vectors a filtered scan scores, given the unfiltered count and
+/// the expected matching rows: never more than either (flat scores only the
+/// matches; IVF's widened probes hold about the unfiltered count of
+/// matches, and never more matches than exist).
+pub(crate) fn filtered_scored(unfiltered: f64, matched: f64) -> f64 {
+    unfiltered.min(matched).max(0.0)
+}
+
+/// The planner's selectivity for the path's filter-column clauses (index
+/// column 2), or `None` when the path has none.
+unsafe fn filter_key_selectivity(
+    root: *mut pg_sys::PlannerInfo,
+    path: *mut pg_sys::IndexPath,
+) -> Option<f64> {
+    if root.is_null() || path.is_null() || (*path).indexclauses.is_null() {
+        return None;
+    }
+    let quals = pg_sys::get_quals_from_indexclauses((*path).indexclauses);
+    if quals.is_null() {
+        return None;
+    }
+    let sel = pg_sys::clauselist_selectivity(
+        root,
+        quals,
+        0,
+        pg_sys::JoinType::JOIN_INNER,
+        std::ptr::null_mut(),
+    );
+    Some(sel.clamp(0.0, 1.0))
+}
+
 #[pgrx::pg_guard]
 pub(crate) unsafe extern "C-unwind" fn amcostestimate(
-    _root: *mut pg_sys::PlannerInfo,
+    root: *mut pg_sys::PlannerInfo,
     path: *mut pg_sys::IndexPath,
     _loop_count: f64,
     index_startup_cost: *mut pg_sys::Cost,
@@ -153,6 +184,23 @@ pub(crate) unsafe extern "C-unwind" fn amcostestimate(
     // ever demonstrably misleads the planner, read the directory here.
     let scored_vectors = scored_vectors(n_vectors, lists, crate::guc::PROBES.get());
 
+    // v2.17.0 filter column: a `col = v` index clause narrows the kernel to
+    // the matching rows (`filter.rs`, `scan.rs::filtered_search_shape`).
+    // Flat scores only those; IVF widens its probes by 1/selectivity so it
+    // scores about the same count as unfiltered, capped at the matches.
+    // The btree lookup is charged per matching row.
+    let key_sel = filter_key_selectivity(root, path);
+    let (scored_vectors, lookup_cost) = match key_sel {
+        Some(sel) => {
+            let matched = (n_vectors as f64 * sel).max(1.0);
+            (
+                filtered_scored(scored_vectors, matched),
+                matched * pg_sys::cpu_index_tuple_cost,
+            )
+        }
+        None => (scored_vectors, 0.0),
+    };
+
     // Convert the modelled CPU time into PostgreSQL's cost unit.
     //
     // PG's unit is "one sequential page read" (`seq_page_cost = 1.0`), with
@@ -195,8 +243,8 @@ pub(crate) unsafe extern "C-unwind" fn amcostestimate(
         return;
     }
 
-    *index_startup_cost = startup_cost;
-    *index_total_cost = startup_cost + cpu_cost;
+    *index_startup_cost = startup_cost + lookup_cost;
+    *index_total_cost = startup_cost + lookup_cost + cpu_cost;
 
     // Phase Z4: report the fraction of the table this scan will return,
     // instead of a hardcoded 0.0.
@@ -251,6 +299,15 @@ pub(crate) unsafe extern "C-unwind" fn amcostestimate(
 mod tests {
     #[allow(unused_imports)]
     use super::*;
+
+    /// A filter key scores at most the matching rows, never more than the
+    /// unfiltered scan would.
+    #[test]
+    fn filtered_scored_is_bounded_by_matches_and_unfiltered() {
+        assert_eq!(filtered_scored(1_000_000.0, 500.0), 500.0);
+        assert_eq!(filtered_scored(15_000.0, 200_000.0), 15_000.0);
+        assert_eq!(filtered_scored(0.0, 10.0), 0.0);
+    }
 
     /// Phase Z4: IVF must be costed for the cells it PROBES.
     ///

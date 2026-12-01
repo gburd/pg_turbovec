@@ -227,11 +227,35 @@ use crate::index::{options, relfile};
 use crate::kernels;
 use crate::vec::Vector;
 
+/// True once PostgreSQL has a cancel or terminate pending for this backend.
+///
+/// Only READS the `sig_atomic_t` pending-interrupt globals (what that type is
+/// for, volatile reads so no other thread's write is optimized away), so it
+/// is safe on any thread, including the rayon workers coarse training runs
+/// on; it never raises.  The graph build installs the same predicate
+/// (`graph_build_and_write`).
+fn cancel_requested() -> bool {
+    unsafe {
+        std::ptr::read_volatile(std::ptr::addr_of!(pg_sys::InterruptPending)) != 0
+            && (std::ptr::read_volatile(std::ptr::addr_of!(pg_sys::QueryCancelPending)) != 0
+                || std::ptr::read_volatile(std::ptr::addr_of!(pg_sys::ProcDiePending)) != 0)
+    }
+}
+
+/// Raise the pending cancel/terminate as PostgreSQL's own error, on the
+/// backend thread, after a cancellable stage stopped early.  When interrupts
+/// are held off `check_for_interrupts!` does not raise; the build cannot
+/// continue without a result, so it fails instead.
+fn raise_pending_interrupt<T>() -> T {
+    pg_sys::check_for_interrupts!();
+    error!("turbovec ambuild: coarse training was cancelled while interrupts were held off");
+}
+
 /// Resolve the IVF coarse-centroid trainer from the GUCs
 /// (`turbovec.ivf_use_emeans`, `turbovec.ivf_emeans_epochs`). Must be
 /// called on the backend thread -- `GucSetting::get` is not valid on a
 /// rayon worker -- so the build path reads it before entering the
-/// build pool and passes the result into `ivf::train_kmeans_with`.
+/// build pool and passes the result into `ivf::train_kmeans_cancellable`.
 fn ivf_trainer_from_guc() -> ivf::Trainer {
     if guc::IVF_USE_EMEANS.get() {
         let epochs = guc::IVF_EMEANS_EPOCHS.get().clamp(1, 64) as usize;
@@ -271,6 +295,80 @@ unsafe fn is_colbert_index(index_relation: pg_sys::Relation) -> bool {
     // non-array type. A non-zero element type ⇒ the indexed column is
     // an array ⇒ ColBERT.
     pg_sys::get_element_type(att.atttypid) != pg_sys::InvalidOid
+}
+
+/// v2.17.0: refuse index shapes the scan does not serve, at CREATE INDEX
+/// time rather than as wrong results or a crash later.
+///
+/// Column 1 must be the vector (or ColBERT token-array) column: the build
+/// and insert paths decode `values[0]` as one, and the filter opclasses are
+/// DEFAULT for plain types, so `USING turbovec (tenant)` would otherwise be
+/// accepted and then dereference an integer as a varlena.  A second key
+/// column must use a `filter_*_ops` opclass (a second vector column would
+/// let `ORDER BY` on it match this index, which ranks by column 1 only); it
+/// must be a plain heap column (an expression has no btree to look it up
+/// in); there may be only one; and only the single-vector flat, IVF and BQ
+/// kinds scan with it (ColBERT has no ORDER BY scan, the graph's beam search
+/// takes no slot mask).
+///
+/// # Safety
+/// `index_relation` is the index being built, with `rd_index` populated.
+unsafe fn validate_index_columns(index_relation: pg_sys::Relation, colbert: bool, graph: bool) {
+    let form = (*index_relation).rd_index;
+    if form.is_null() {
+        return;
+    }
+    let name = crate::index::scan::index_relname(index_relation);
+    let nkey = (*form).indnkeyatts as usize;
+    if opfamily_is_filter(*(*index_relation).rd_opfamily) {
+        error!(
+            "turbovec index \"{name}\": the first column must be the vector column \
+             (a filter column may only follow it)"
+        );
+    }
+    if nkey < 2 {
+        return;
+    }
+    if nkey > 2 {
+        error!(
+            "turbovec index \"{name}\": at most one filter column may follow the vector column ({nkey} key columns given)"
+        );
+    }
+    if !opfamily_is_filter(*(*index_relation).rd_opfamily.add(1)) {
+        error!(
+            "turbovec index \"{name}\": the second column must be a filter column \
+             (int2, int4, int8, text, uuid, bool or date with its filter_*_ops opclass), \
+             not a second vector column"
+        );
+    }
+    if colbert || graph {
+        error!(
+            "turbovec index \"{name}\": a filter column is supported on flat, IVF and 1-bit indexes, not on a {} index",
+            if colbert { "ColBERT" } else { "graph" }
+        );
+    }
+    let keys = (*form).indkey.values.as_slice((*form).indnatts as usize);
+    if keys[1] <= 0 {
+        error!(
+            "turbovec index \"{name}\": the filter column must be a plain table column, not an expression"
+        );
+    }
+}
+
+/// True when `opfamily` is one of the extension's `filter_*_ops` families.
+unsafe fn opfamily_is_filter(opfamily: pg_sys::Oid) -> bool {
+    let tup = pg_sys::SearchSysCache1(
+        pg_sys::SysCacheIdentifier::OPFAMILYOID as i32,
+        pg_sys::Datum::from(opfamily),
+    );
+    if tup.is_null() {
+        return false;
+    }
+    let form = pg_sys::GETSTRUCT(tup) as pg_sys::Form_pg_opfamily;
+    let fname = std::ffi::CStr::from_ptr((*form).opfname.data.as_ptr()).to_bytes();
+    let is_filter = fname.starts_with(b"filter_") && fname.ends_with(b"_ops");
+    pg_sys::ReleaseSysCache(tup);
+    is_filter
 }
 
 /// Default IVF `nlist` for a ColBERT token index built without an
@@ -579,6 +677,7 @@ pub(crate) unsafe extern "C-unwind" fn ambuild(
     // token search work), so when the user didn't pin `lists` we
     // default it to a sane nlist. `assign_dups` is honoured as-is.
     let colbert = is_colbert_index(index_relation);
+    validate_index_columns(index_relation, colbert, cfg_graph);
     if cfg_graph && colbert {
         error!(
             "turbovec ambuild: graph = true is not supported for a ColBERT/multivector index (vec_colbert_ops); a graph index is single-vector only"
@@ -1145,17 +1244,23 @@ unsafe fn ivf_build_and_write(
     // P0 (managed-PG readiness): poll at each build-stage boundary.
     // No buffer lock is held between stages. This makes a large
     // `CREATE INDEX` cancellable at stage granularity (k-means /
-    // assign-sweep / encode / persist). Finer-grained polling INSIDE
-    // train_kmeans's Lloyd loop needs an interrupt callback threaded
-    // into the pure-Rust ivf module (tracked follow-up); stage-
-    // boundary polling is the first, lock-free increment.
+    // assign-sweep / encode / persist); coarse training itself polls
+    // `cancel_requested` once per Lloyd iteration / e-means batch.
     pg_sys::check_for_interrupts!();
     // Read the trainer GUCs on the BACKEND thread (GucSetting::get must
     // not run on a rayon worker; see guc.rs). e-means is the default.
     let trainer = ivf_trainer_from_guc();
     let model = super::build_pool::install(build_pool, || {
-        ivf::train_kmeans_with(&sample, sample_count, lists, dim, trainer)
+        ivf::train_kmeans_cancellable(
+            &sample,
+            sample_count,
+            lists,
+            dim,
+            trainer,
+            &cancel_requested,
+        )
     });
+    let model = model.unwrap_or_else(raise_pending_interrupt);
     drop(sample);
     trace_stage!("1_train_kmeans", t0);
 
@@ -1598,8 +1703,16 @@ unsafe fn bq_ivf_build_and_write(
     pg_sys::check_for_interrupts!(); // stage boundary; no lock held
     let trainer = ivf_trainer_from_guc();
     let model = super::build_pool::install(build_pool, || {
-        ivf::train_kmeans_with(&sample, sample_count, lists, dim, trainer)
+        ivf::train_kmeans_cancellable(
+            &sample,
+            sample_count,
+            lists,
+            dim,
+            trainer,
+            &cancel_requested,
+        )
     });
+    let model = model.unwrap_or_else(raise_pending_interrupt);
     drop(sample);
 
     // 2. Streamed assign sweep + corpus-mean accumulation in ONE pass.
@@ -1858,10 +1971,7 @@ unsafe fn graph_build_and_write(
     // collapses. `graph` stays Postgres-free -- only this closure touches
     // pg_sys, and it only READS PG's sig_atomic_t pending-interrupt
     // globals (exactly what that type is for), never calling a PG API.
-    let _abort_guard = graph::install_abort_predicate(|| unsafe {
-        pg_sys::InterruptPending != 0
-            && (pg_sys::QueryCancelPending != 0 || pg_sys::ProcDiePending != 0)
-    });
+    let _abort_guard = graph::install_abort_predicate(cancel_requested);
     let (adjacency, entry_point) = super::build_pool::install(build_pool, || {
         if partitions <= 1 {
             graph::build_vamana(&flat, n_vectors, dim)

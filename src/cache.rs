@@ -1473,6 +1473,37 @@ impl ScanHandle {
         }
     }
 
+    /// Top-`k` over exactly the external ids in `allowed`, for the
+    /// `Mutable` arm (this transaction's own uncommitted copy, whose slot
+    /// order no longer matches disk, so [`Self::allow_slot_mask`] cannot
+    /// apply).  `IdMapIndex` resolves the ids to its own slots and runs the
+    /// same in-kernel masked search, so the result is the true top-`k`
+    /// among `allowed` rather than a post-filtered unfiltered search.
+    /// Ids the copy does not hold are skipped (it rejects unknown ids).
+    /// `None` for every other arm.
+    pub(crate) fn search_allowed_ids(
+        &self,
+        queries: &[f32],
+        k: usize,
+        allowed: &HashSet<u64>,
+    ) -> Option<(Vec<f32>, Vec<u64>)> {
+        let ScanHandle::Mutable(a) = self else {
+            return None;
+        };
+        bounded(|| {
+            let idx = a.read();
+            let ids: Vec<u64> = allowed
+                .iter()
+                .copied()
+                .filter(|&id| idx.contains(id))
+                .collect();
+            if ids.is_empty() {
+                return Some((Vec::new(), Vec::new()));
+            }
+            idx.search_with_allowlist(queries, k, Some(&ids)).ok()
+        })
+    }
+
     /// An all-live slot mask (every slot `true`) for a `ReadOnly` handle, whose
     /// slot order is the on-disk order a tombstone bitmap is indexed by; `None`
     /// for every other arm.

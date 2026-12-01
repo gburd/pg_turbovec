@@ -4,6 +4,98 @@ All notable changes to `pg_turbovec` are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.17.0] — 2026-12-01
+
+MINOR: **a filter column for `WHERE col = v`**, and **a cancellable IVF
+build**.  No wire-format change (`MetaPageData::version` stays **8**) and no
+REINDEX: existing indexes are untouched.  New SQL objects (seven filter
+operator classes and `turbovec.last_filter_mode()`) and two GUCs, so this is a
+minor.
+
+### Added
+
+- **Filter column.**  A turbovec index may name one plain column after the
+  vector column:
+
+  ```sql
+  CREATE INDEX ON items USING turbovec (emb vec_cosine_ops, tenant_id);
+  CREATE INDEX ON items (tenant_id);
+  ```
+
+  The planner then hands `WHERE tenant_id = v` to the index, and the scan
+  narrows the vector search to the rows a btree on the column returns under
+  the query's snapshot.  Up to `turbovec.filter_exact_max` matches (default
+  1024) it scores and exactly reranks every one, so the filtered top-k is exact
+  and IVF probes every cell; above that the match set masks the kernel, and
+  the IVF probe count and candidate window widen by 1/selectivity.  On a
+  200,000 x 64-d IVF index (`lists = 256`, default settings, filter
+  independent of vector position) recall@10 against the exact filtered top-10
+  is 1.000 / 1.000 / 0.994 at 0.1% / 1% / 10% selectivity, against 0.002 /
+  0.030 / 0.270 for the single-column index, at 16-24 ms against 12 ms.
+  The value is not stored in the index, so no relfile writer, VACUUM path or
+  on-disk format changed; the executor rechecks the qual on every row.
+  Only a btree that lists every row is used as the match source: valid, not
+  partial, no expressions, the query's collation, and the query's `=` in its
+  operator family.  Without one the scan post-filters (correct, fewer rows)
+  and warns once per backend.  Types `int2`, `int4`, `int8` (one family, so
+  cross-type literals such as `bigint_col = 5` are keys), `text`, `uuid`,
+  `bool`, `date`; flat, IVF and 1-bit indexes; equality only.  A non-vector
+  first column or a second vector column is refused at `CREATE INDEX`, and a
+  plan that reaches the index with the filter but no `ORDER BY` errors
+  instead of returning nothing.  The exact path was also checked on
+  turbovec's staged (planes) layout at 60,000 rows on AVX-512: recall@10
+  1.000 with and without planes.  This
+  closes the filtered-search gap against pg_pinecone noted in
+  `docs/COMPARE_PG_PINECONE.md`.  Guide: `docs/FILTERING.md` § 2.5.
+- `turbovec.last_filter_mode()` reports how the backend's last scan used its
+  filter (`none`, `empty`, `exact`, `masked`, `postfilter`), the btree match
+  count, and the IVF probe count.
+- GUCs `turbovec.filter_exact_max` (default 1024) and
+  `turbovec.filter_max_matches` (default 1,000,000; past it the scan stops
+  collecting matches and post-filters, bounding per-scan memory).
+
+### Fixed
+
+- **`CREATE INDEX ... WITH (lists = N)` now stops promptly on a cancel or
+  terminate.**  The IVF coarse training (e-means by default, Lloyd under
+  `turbovec.ivf_use_emeans = off`) never returned to PostgreSQL until it
+  finished, so `pg_cancel_backend`, `pg_terminate_backend` and
+  `pg_ctl stop -m fast` waited for the whole training: on a 400,000 x 256-d
+  table with `lists = 2000`, a cancel sent 8 s in took 186-187 s to take
+  effect (2.16.4), and a 10M-row build observed on 2026-11-20 could not be
+  stopped for over ten minutes.  Training now polls for a pending interrupt
+  once per e-means batch, Lloyd iteration and k-means++ seed, and the build
+  raises the cancel on its own thread; the same cancel takes 0.04-0.32 s.
+  Centroids are bit-identical when nothing is cancelled.  turbovec fork:
+  `cluster::cluster_emeans_cancellable` (carry #8, `e3d6bb5`).
+
+### Documentation
+
+- README FAQ and `docs/PRODUCTION.md`: a query can return fewer rows than its
+  `LIMIT` when many of the nearest index entries are rows its snapshot cannot
+  see (deleted or updated but not vacuumed, uncommitted or rolled back),
+  because only `turbovec.search_k` candidates reach the executor under the
+  default `iterative_scan = off`.  Remedies: `relaxed_order`, a larger
+  `search_k`, VACUUM.  Reported by txfs19260817; pgvector documents the same
+  behaviour.
+
+### Testing
+
+- Twelve `#[pg_test]`s for the filter column: flat and IVF exact results
+  against a heap sort, the masked path, `= NULL` and no-btree fallbacks, this
+  transaction's own uncommitted rows scored over the dirty copy, the qual
+  recheck, partial and other-collation btrees never used, cross-type integer
+  keys, the no-ORDER-BY refusal (PG 18+), and three refused index shapes.  The
+  SQL tests fail on 2.16.4 ("access method "turbovec" does not support
+  multicolumn indexes"); the recheck, partial-btree, first-column and
+  second-vector-column tests were each confirmed to fail with their fix
+  reverted (the first-column one by crashing the backend).
+- `tests/e2e/06_filter_column.sh`: the filtered scan follows MVCC across
+  sessions (own uncommitted rows seen, another session's later commit seen
+  under READ COMMITTED, rolled-back rows never) and returns the exact filtered
+  top-10.
+- turbovec: `emeans_cancellable_matches_uncancelled_and_stops_early`.
+
 ## [2.16.4] — 2026-11-23
 
 PATCH: **three correctness fixes in how the index follows transactions and

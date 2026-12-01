@@ -508,7 +508,12 @@ SET turbovec.normalize_on_insert = on;
 -- never is, so under relaxed_order the executor drove the AM's OWN
 -- refill schedule to its cap (max_probes/max_scan_tuples) on EVERY
 -- query regardless of LIMIT. off may under-return under a
--- SELECTIVE WHERE filter -- opt into relaxed_order for that case.
+-- SELECTIVE WHERE filter, and whenever many of the nearest index
+-- entries are rows the snapshot cannot see (deleted/updated but not
+-- yet vacuumed, other sessions' uncommitted or rolled-back inserts):
+-- the first search_k candidates are all the executor gets. Opt into
+-- relaxed_order (or raise search_k, or let VACUUM run) for that case;
+-- for WHERE col = v use a filter column (docs/FILTERING.md § 2.5).
 -- pgvector parity: mirrors hnsw.iterative_scan (which also defaults
 -- off; strict_order is future work).
 SET turbovec.iterative_scan = off;  -- off (default) | relaxed_order

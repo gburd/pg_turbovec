@@ -1418,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "pg_turbovec"
-version = "2.17.0"
+version = "2.17.1"
 dependencies = [
  "criterion",
  "gemm",

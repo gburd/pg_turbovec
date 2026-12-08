@@ -5,21 +5,21 @@ the latest patch of each major on
 every push (`cargo pgrx init --download`), so the "Tested patch" column below
 is the floor at the time of writing, not a pin.
 
-The test count (**513 passed / 9 ignored** on PostgreSQL 13 to 17 and the pg16
-classic leg, **514** on 18 and 19, as of v2.17.0) differs by one test: the
+The test count (**514 passed / 9 ignored** on PostgreSQL 13 to 17 and the pg16
+classic leg, **515** on 18 and 19, as of v2.17.1) differs by one test: the
 no-`ORDER BY` filter-column refusal only arises where PostgreSQL counts
 disabled plan nodes (18+). The per-major notes below otherwise record only the
 C-ABI shape differences the extension shims.
 
 | Version | Status | Tests | Notes |
 |---|---|---|---|
-| 13.x | ✅ Supported | 513 passed / 9 ignored | `aminsert` 7-arg shape; no `amsummarizing` / `amadjustmembers` fields. |
-| 14.x | ✅ Supported | 513 passed / 9 ignored | `aminsert` gained `indexUnchanged`; no `amsummarizing` field. |
-| 15.x | ✅ Supported | 513 passed / 9 ignored | Same shape as 14. |
-| 16.x | ✅ Supported | 513 passed / 9 ignored | Reference platform during development. |
-| 17.x | ✅ Supported | 513 passed / 9 ignored | Benchmark platform. |
-| 18.x | ✅ Supported | 514 passed / 9 ignored | `relopt_parse_elt` gained `isset_offset`. CI-validated every push (`.github/workflows/test.yml` matrix leg `test (18)`). |
-| 19.x | ✅ Supported | 514 passed / 9 ignored | PostgreSQL 19.0 went GA 2026-11-16; validated on a from-source build of the official `postgresql-19.0.tar.bz2`. pgrx 0.19.4. PG19 C-ABI deltas: `LockBuffer`'s `mode` param became `BufferLockMode::Type` (u32) — shimmed via `relfile::lock_buffer_mode`; `rd_locator.relNumber` same as pg16+. |
+| 13.x | ✅ Supported | 514 passed / 9 ignored | `aminsert` 7-arg shape; no `amsummarizing` / `amadjustmembers` fields. |
+| 14.x | ✅ Supported | 514 passed / 9 ignored | `aminsert` gained `indexUnchanged`; no `amsummarizing` field. |
+| 15.x | ✅ Supported | 514 passed / 9 ignored | Same shape as 14. |
+| 16.x | ✅ Supported | 514 passed / 9 ignored | Reference platform during development. |
+| 17.x | ✅ Supported | 514 passed / 9 ignored | Benchmark platform. |
+| 18.x | ✅ Supported | 515 passed / 9 ignored | `relopt_parse_elt` gained `isset_offset`. CI-validated every push (`.github/workflows/test.yml` matrix leg `test (18)`). |
+| 19.x | ✅ Supported | 515 passed / 9 ignored | PostgreSQL 19.0 went GA 2026-11-16; validated on a from-source build of the official `postgresql-19.0.tar.bz2`. pgrx 0.19.4. PG19 C-ABI deltas: `LockBuffer`'s `mode` param became `BufferLockMode::Type` (u32) — shimmed via `relfile::lock_buffer_mode`; `rd_locator.relNumber` same as pg16+. |
 
 > Test counts and patch versions above are the exact numbers CI
 > installs and reports as of the most recent green run

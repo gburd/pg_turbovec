@@ -1,0 +1,7 @@
+-- pg_turbovec upgrade 2.17.0 -> 2.17.1
+-- Run automatically by `ALTER EXTENSION pg_turbovec UPDATE TO '2.17.1';`.
+--
+-- No new or changed SQL objects. v2.17.1 fixes the commit-time write of an
+-- index dropped earlier in the same transaction (DROP INDEX after an insert;
+-- PostgreSQL 19 REPACK (CONCURRENTLY) with concurrent writes).
+-- Intentionally empty apart from this comment.

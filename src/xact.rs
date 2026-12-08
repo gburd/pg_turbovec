@@ -138,6 +138,125 @@ fn validate_flush_snapshot(
     }
 }
 
+/// The index a dirty entry's pending rows must be written to at commit, or
+/// `None` when no index owns them any more.
+///
+/// An entry is keyed by the index OID it was loaded under and records the
+/// relfilenode it was loaded from.  If that OID still exists, the rows go
+/// there even when its relfilenode changed: every path that rebuilds an
+/// index from the heap (REINDEX, TRUNCATE, a table rewrite) runs `ambuild`,
+/// which drops the entry, so an entry that is still dirty here saw its
+/// storage copied (`ALTER INDEX ... SET TABLESPACE`), and the copy lacks
+/// exactly these rows.  `REPACK (CONCURRENTLY)` gives an index heap-built
+/// storage without `ambuild` on its OID, but it cannot run in a transaction
+/// block and its replay writes to the transient copy, so its backend never
+/// holds a dirty entry under the original index.
+///
+/// If the OID was dropped earlier in the transaction, `index_open` would
+/// raise "could not open relation".  The storage either went with it
+/// (`DROP INDEX`, or an `ALTER TABLE` that rebuilt the index under a new
+/// OID: the rebuild already holds the rows), or another index took it over
+/// in this transaction, and the rows belong there:
+///
+/// * `ALTER TABLE ... ALTER COLUMN ... TYPE` that keeps the index's storage
+///   drops the index and re-creates it on the same relfilenode.
+/// * `REPACK (CONCURRENTLY)` (PostgreSQL 19) replays concurrent changes into
+///   a transient copy of each index (`<idx>_repacknew`), then swaps the
+///   copy's relfilenode into the ORIGINAL index and drops the copy, all
+///   before commit.
+///
+/// NB: this relies on nothing invalidating a dirty entry when its index is
+/// dropped; a DROP hook that did so would lose the REPACK rows.
+///
+/// # Safety
+/// Must run inside a transaction with catalog access (the PreCommit hook).
+unsafe fn flush_target(indexrelid: pg_sys::Oid, relfilenode: u32) -> Option<pg_sys::Oid> {
+    // An index we inserted into is already locked by this transaction;
+    // AccessShareLock is granted at once, and released again if the OID
+    // is gone.
+    let rel = pg_sys::try_relation_open(indexrelid, pg_sys::AccessShareLock as i32);
+    if !rel.is_null() {
+        pg_sys::relation_close(rel, pg_sys::NoLock as i32);
+        return Some(indexrelid);
+    }
+    index_owning_relfilenode(relfilenode)
+}
+
+/// The turbovec index that took over `relfilenode` in this transaction, or
+/// `None` if no index did.
+///
+/// A relfilenode is unique only per tablespace, and a temp relation may
+/// share one with a permanent relation, so a match must also be a turbovec
+/// index this transaction holds AccessExclusiveLock on: REPACK locks every
+/// original index that way before the swap, and a newly created index is
+/// locked that way by its creator.  More than one such match raises an
+/// error rather than guessing.
+///
+/// The dropped index's tablespace is no longer known, so this scans
+/// `pg_class` on the relfilenode alone; it runs only for an index dropped
+/// after an insert in the same transaction.
+unsafe fn index_owning_relfilenode(relfilenode: u32) -> Option<pg_sys::Oid> {
+    // `DROP EXTENSION pg_turbovec CASCADE` drops the access method too.
+    let turbovec_am = pg_sys::get_index_am_oid(c"turbovec".as_ptr(), true);
+    if turbovec_am == pg_sys::InvalidOid {
+        return None;
+    }
+    let class = pg_sys::table_open(pg_sys::RelationRelationId, pg_sys::AccessShareLock as i32);
+    let mut key: pg_sys::ScanKeyData = std::mem::zeroed();
+    pg_sys::ScanKeyInit(
+        &mut key,
+        pg_sys::Anum_pg_class_relfilenode as i16,
+        pg_sys::BTEqualStrategyNumber as u16,
+        pg_sys::Oid::from(pg_sys::F_OIDEQ),
+        pg_sys::Datum::from(pg_sys::Oid::from(relfilenode)),
+    );
+    let scan = pg_sys::systable_beginscan(
+        class,
+        pg_sys::InvalidOid,
+        false,
+        std::ptr::null_mut(),
+        1,
+        &mut key,
+    );
+    let mut found = Vec::new();
+    loop {
+        let tup = pg_sys::systable_getnext(scan);
+        if tup.is_null() {
+            break;
+        }
+        let form = pg_sys::GETSTRUCT(tup) as pg_sys::Form_pg_class;
+        if (*form).relkind as u8 == pg_sys::RELKIND_INDEX as u8
+            && (*form).relam == turbovec_am
+            && locked_exclusively_by_me((*form).oid)
+        {
+            found.push((*form).oid);
+        }
+    }
+    pg_sys::systable_endscan(scan);
+    pg_sys::table_close(class, pg_sys::AccessShareLock as i32);
+    if found.len() > 1 {
+        pgrx::error!(
+            "turbovec: rows inserted into a dropped index belong to relfilenode {relfilenode}, \
+             which {} indexes now claim ({found:?})",
+            found.len()
+        );
+    }
+    found.first().copied()
+}
+
+/// True when this transaction holds AccessExclusiveLock (or stronger) on
+/// relation `oid`.  `CheckRelationOidLockedByMe` would do, but older minor
+/// releases of PostgreSQL 13-16 lack it.
+unsafe fn locked_exclusively_by_me(oid: pg_sys::Oid) -> bool {
+    let rel = pg_sys::RelationIdGetRelation(oid);
+    if rel.is_null() {
+        return false;
+    }
+    let locked = pg_sys::CheckRelationLockedByMe(rel, pg_sys::AccessExclusiveLock as i32, true);
+    pg_sys::RelationClose(rel);
+    locked
+}
+
 unsafe fn flush_to_relfile(
     indexrelid: pg_sys::Oid,
     idx: &turbovec::IdMapIndex,
@@ -147,13 +266,6 @@ unsafe fn flush_to_relfile(
     // ShareUpdateExclusiveLock, REINDEX holds AccessExclusiveLock,
     // and our writer must NOT block readers.
     let rel = pg_sys::index_open(indexrelid, pg_sys::RowExclusiveLock as i32);
-    if rel.is_null() {
-        // Index was dropped between the aminsert and the PreCommit
-        // (e.g. user did INSERT then DROP INDEX in the same tx).
-        // Bail silently; the heap rows aren't indexed but that's
-        // already the user's stated intent.
-        return None;
-    }
     // v1.29.1 corruption fix #2 (deferred-flush lost-update):
     // RECONCILE this transaction's upserts onto the CURRENT on-disk
     // state instead of blindly rewriting the whole relfile from this
@@ -250,6 +362,7 @@ pub(crate) fn ensure_xact_callbacks_registered() {
         // the still-dirty entries.
         register_xact_callback(PgXactCallbackEvent::PreCommit, || {
             XACT_CB_REGISTERED.with(|r| r.set(false));
+            cache::discard_displaced();
             let dirty = cache::drain_dirty();
             if dirty.is_empty() {
                 return;
@@ -277,16 +390,32 @@ pub(crate) fn ensure_xact_callbacks_registered() {
             // left half-flushed. (The on-disk-dup guard inside
             // reconcile_and_write_flush stays too, but it fires on
             // pre-existing corruption, not on this txn's snapshot.)
+            // Where each entry goes is resolved here too, for the same
+            // reason: it reads the catalog and may raise.
+            let mut targets = Vec::with_capacity(dirty.len());
             for d in &dirty {
                 let guard = d.index.read();
                 validate_flush_snapshot(d.key.rel_oid, &guard, &d.persist);
                 drop(guard);
+                targets.push(unsafe { flush_target(d.key.rel_oid, d.relfilenode) });
             }
-            for d in &dirty {
+            for (d, target) in dirty.iter().zip(targets) {
+                let Some(target) = target else {
+                    // The index and its storage were dropped in this
+                    // transaction: nothing to write, and nothing left to
+                    // keep the rows for.
+                    cache::clear_dirty(d.key, None);
+                    continue;
+                };
                 let guard = d.index.read();
-                let outcome = unsafe { flush_to_relfile(d.key.rel_oid, &*guard, &d.persist) };
+                let outcome = unsafe { flush_to_relfile(target, &*guard, &d.persist) };
                 drop(guard);
                 cache::clear_dirty(d.key, outcome);
+                if target != d.key.rel_oid {
+                    // The storage now belongs to another index (REPACK
+                    // swapped it); its cached copies predate this write.
+                    cache::invalidate(target);
+                }
             }
             unsafe {
                 pg_sys::PopActiveSnapshot();
@@ -301,6 +430,7 @@ pub(crate) fn ensure_xact_callbacks_registered() {
         // post-rollback reload for a fast hot path.
         register_xact_callback(PgXactCallbackEvent::Abort, || {
             XACT_CB_REGISTERED.with(|r| r.set(false));
+            cache::discard_displaced();
             cache::invalidate_dirty();
         });
 

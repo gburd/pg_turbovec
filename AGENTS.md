@@ -133,7 +133,7 @@ backward-compatibly (a v4 binary reads v3 indexes as flat, no
 REINDEX). Future majors should attempt to remain online-upgradable
 from the 1.x line unless the cost of doing so is prohibitive.
 
-### Current (as of v2.17.0, 2026-12-01)
+### Current (as of v2.17.1, 2026-12-08)
 
 `docs/UPGRADING.md` holds the authoritative, per-release migration matrix —
 it is updated every release and drift-check enforces that. The summary:
@@ -150,13 +150,14 @@ it is updated every release and drift-check enforces that. The summary:
 | 2.16.2      | 2.16.3 | `ALTER EXTENSION` only — no REINDEX. **e-means IVF build parallelised**: since v2.16.0 e-means (default IVF trainer) assigned serially on one core, stalling a large build (10M/`lists=3162` hung >40 min); it now runs across the build pool (~12 min on 96 cores). Centroids **byte-identical** to prior e-means builds, so recall/scoring/format unchanged — build-time only. Plus two flaky-test fixes. Found on a metal 10M competitive bench. |
 | 2.16.3      | 2.16.4 | `ALTER EXTENSION` only — no REINDEX to upgrade (REINDEX only an index already damaged; see CHANGELOG). **Savepoint rollback, cross-session visibility, unlogged crash recovery fixed** (external report): a subtransaction abort now undoes only its own pending rows; a scan rebases a dirty entry that predates the on-disk version; the init fork is WAL-logged. New `tests/e2e/` suite (real commits, two sessions, crash) in CI. No wire/SQL change. |
 | 2.16.4      | 2.17.0 | `ALTER EXTENSION` only — no REINDEX. **MINOR: filter column + cancellable IVF build.** `USING turbovec (emb, col)` + a btree on col narrows a `WHERE col = v` scan to the btree's matches (exact up to `filter_exact_max`, else masked with IVF probes/window widened by 1/selectivity); nothing stored, no writer/VACUUM/wire change. IVF coarse training polls for cancel per batch/iteration (fork carry #8 `e3d6bb5`). +7 opclasses, `last_filter_mode()`, +2 GUCs. |
+| 2.17.0      | 2.17.1 | `ALTER EXTENSION` only — no REINDEX by the upgrade. **PATCH:** the deferred commit-time flush (`xact.rs::flush_target`) skips a dropped index and follows storage another index took over in the transaction (PG19 `REPACK (CONCURRENTLY)`, ALTER COLUMN TYPE keeping the index); a dirty cache entry follows its index to copied storage (`SET TABLESPACE`); a rebuild in a rolled-back savepoint restores the pending rows. REINDEX an index that took `INSERT; SET TABLESPACE; INSERT`, or a savepoint-rolled-back REINDEX/TRUNCATE after inserts, in one transaction on 2.15.2–2.17.0. |
 
 One exception worth knowing: a **`bit_width = 1`** index created before
 v2.7.0 that took inserts after a VACUUM should be `REINDEX`ed — v2.7.0 fixed
 a tombstone-resurrection bug in the BQ insert path. 2/3/4-bit was never
 affected.
 
-### Where the project actually is (v2.17.0)
+### Where the project actually is (v2.17.1)
 
 Per-release detail lives in `CHANGELOG.md`; this section is only what an
 agent needs to orient. Do not add release blurbs here — they go stale and
@@ -512,7 +513,7 @@ Every tagged release must:
 1. Have an entry in `CHANGELOG.md` with the date and a Migration
    section describing the upgrade action.
 2. Have a corresponding migration file in `migrations/`, even if empty.
-3. Pass `cargo pgrx test pg16` cleanly (current count: 513 passed (514 on PG 18+),
+3. Pass `cargo pgrx test pg16` cleanly (current count: 514 passed (515 on PG 18+),
    9 ignored, uniform across every CI leg pg13-19).
 4. Pass `bash scripts/drift-check.sh`.
 5. Be tagged AND pushed to BOTH `origin` (Codeberg) and `github`

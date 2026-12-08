@@ -1611,30 +1611,20 @@ mod tests {
         cache::invalidate_all();
     }
 
-    /// REINDEX stale-dirty-entry hazard: a long-lived backend holds a
-    /// DIRTY AM-cache entry (unflushed inserts) keyed on the index
-    /// `rel_oid`. A `REINDEX` rebuilds the relfile under a NEW
-    /// relfilenode while keeping the same `rel_oid`. The next
-    /// `aminsert` on that backend calls `am_lookup_for_mutation` with
-    /// the NEW relfilenode; the pre-fix branch returned the
-    /// pre-REINDEX dirty index anyway ("impossible in practice" -- but
-    /// a pooled backfill writer whose transaction spans a REINDEX makes
-    /// it routine), so its obsolete `slot_to_id` would be spliced onto
-    /// the freshly-rebuilt relfile, re-introducing a duplicate id.
-    /// DROP+CREATE sidesteps it because a new `rel_oid` never matches
-    /// the stale entry.
+    /// A dirty AM-cache entry whose index changed storage under it.
     ///
-    /// Found while investigating the 2026-11-13 agora dup-id report;
-    /// that report turned out to be a different cause (a cancelled
-    /// VACUUM, fixed in v2.15.1), but this stale-serve path is a real
-    /// latent hazard in its own right and is closed here.
-    ///
-    /// The fix: a relfilenode change under a dirty entry means the index
-    /// was rebuilt out from under us; the dirty in-memory mutations
-    /// target a relfile that no longer exists, so the entry MUST be
-    /// dropped and reloaded from the fresh relfile, never served.
+    /// A REINDEX (or TRUNCATE, or a table rewrite) rebuilds the index
+    /// from the heap under a new relfilenode, and its `ambuild` drops the
+    /// entry first, so the next insert reloads the rebuilt relfile.  The
+    /// 2.15.2 fix also made `am_lookup_for_mutation` drop any entry whose
+    /// relfilenode no longer matched.  But by the time a DIRTY entry
+    /// sees a new relfilenode, the only remaining cause is a storage COPY
+    /// (`ALTER INDEX ... SET TABLESPACE`), whose new relfile lacks the
+    /// entry's pending rows; dropping the entry lost them (they committed
+    /// in the heap but never reached the index).  A dirty entry must follow
+    /// the new storage, and a clean one must still be dropped.
     #[pg_test]
-    fn mutation_lookup_drops_stale_dirty_entry_after_relfilenode_change() {
+    fn mutation_lookup_follows_new_storage_only_when_dirty() {
         use crate::cache::{self, CacheKey, PersistState};
         use crate::index::relfile;
         use turbovec::IdMapIndex;
@@ -1705,26 +1695,38 @@ mod tests {
             p.version += 1;
         }));
 
-        // Look the DIRTY entry up with a DIFFERENT relfilenode, exactly
-        // what the next aminsert sees after a REINDEX rebuilds the
-        // relfile. The entry (loaded against R1) MUST NOT be served; its
-        // obsolete slot_to_id would re-corrupt the rebuilt relfile. This
-        // isolates the lookup guard itself -- it does NOT go through a
-        // SQL REINDEX (which would also purge the entry via ambuild's
-        // invalidate), so it proves the guard alone is sufficient.
+        // Look the DIRTY entry up with a different relfilenode, as the next
+        // aminsert does after ALTER INDEX ... SET TABLESPACE copied the
+        // storage.  It must be served, pending row included, and relabelled
+        // with the new relfilenode.
         let r2 = r1.wrapping_add(1);
         assert_ne!(r1, r2);
-        let got = cache::am_lookup_for_mutation(key, r2);
         assert!(
-            got.is_none(),
-            "a dirty entry from the pre-REINDEX relfilenode must be dropped, not served"
+            cache::am_lookup_for_mutation(key, r2).is_some(),
+            "a dirty entry must follow its index to new storage, not drop its pending rows"
         );
-        // And the entry is gone, so the caller reloads from the fresh relfile.
-        assert_eq!(
-            cache::am_touched_ids(oid),
-            None,
-            "the stale dirty entry must be removed from the cache"
+        assert_eq!(cache::am_touched_ids(oid), Some(vec![9001]));
+        assert!(
+            cache::am_lookup_for_mutation(key, r2).is_some(),
+            "the entry must now be labelled with the new relfilenode"
         );
+
+        // Once clean (committed), a relfilenode change means the entry
+        // describes storage that is gone: drop it.
+        cache::clear_dirty(
+            key,
+            Some(relfile::FlushOutcome {
+                stamped_version: 1,
+                snapshot_is_current: true,
+                carries_tombstones: false,
+            }),
+        );
+        let r3 = r2.wrapping_add(1);
+        assert!(
+            cache::am_lookup_for_mutation(key, r3).is_none(),
+            "a clean entry for old storage must be dropped"
+        );
+        assert_eq!(cache::am_touched_ids(oid), None);
         cache::invalidate_all();
     }
 
@@ -8386,6 +8388,48 @@ mod tests {
         assert_eq!(subxact_flushed("t_sxb", oid), want);
     }
 
+    /// A REINDEX or TRUNCATE in a savepoint that rolls back restores the
+    /// index's old storage, which lacks the rows this transaction inserted
+    /// before the savepoint.  `ambuild` drops the dirty entry holding them,
+    /// so the rollback must put it back, or those rows commit in the heap
+    /// and never reach the index.  A rebuild that sticks must still drop it
+    /// (the rebuilt relfile already has the rows).
+    #[pg_test]
+    fn subxact_rollback_of_a_rebuild_keeps_the_rows_inserted_before_it() {
+        let oid = subxact_fixture("t_sxr");
+        let begin = || unsafe { pg_sys::BeginInternalSubTransaction(std::ptr::null()) };
+        let release = || unsafe { pg_sys::ReleaseCurrentSubTransaction() };
+        let rollback = || unsafe { pg_sys::RollbackAndReleaseCurrentSubTransaction() };
+        Spi::run(&subxact_row("t_sxr", 1001)).unwrap();
+        begin();
+        Spi::run("REINDEX INDEX t_sxr_idx").unwrap();
+        rollback();
+        begin();
+        Spi::run("TRUNCATE t_sxr").unwrap();
+        rollback();
+        Spi::run(&subxact_row("t_sxr", 1002)).unwrap();
+        assert_eq!(
+            subxact_self_found("t_sxr", &[1001, 1002]),
+            vec![1001, 1002],
+            "rows inserted before a rolled-back rebuild must stay findable"
+        );
+        assert_eq!(subxact_flushed("t_sxr", oid), vec![1001, 1002]);
+
+        // A rebuild that is released (kept) takes the rows from the heap and
+        // leaves nothing pending for them.
+        Spi::run(&subxact_row("t_sxr", 1003)).unwrap();
+        begin();
+        Spi::run("REINDEX INDEX t_sxr_idx").unwrap();
+        release();
+        assert!(
+            crate::cache::drain_dirty()
+                .iter()
+                .all(|d| d.key.rel_oid != oid),
+            "a kept rebuild must not leave the pre-rebuild entry pending"
+        );
+        assert_eq!(subxact_self_found("t_sxr", &[1003]), vec![1003]);
+    }
+
     /// The cache entry outlives the transaction: after a commit, the next
     /// transaction in the backend reuses it.  Its pending-upsert lists must
     /// be emptied together, or a savepoint rollback in that next transaction
@@ -10050,7 +10094,7 @@ mod tests {
             "2.7.0", "2.7.1", "2.7.2", "2.7.3", "2.7.4", "2.7.5", "2.7.6", "2.8.0", "2.8.1",
             "2.8.2", "2.8.3", "2.8.4", "2.9.0", "2.10.0", "2.10.1", "2.10.2", "2.10.3", "2.11.0",
             "2.12.0", "2.12.1", "2.13.0", "2.14.0", "2.14.1", "2.15.0", "2.15.1", "2.15.2",
-            "2.16.0", "2.16.1", "2.16.2", "2.16.3", "2.16.4", "2.17.0",
+            "2.16.0", "2.16.1", "2.16.2", "2.16.3", "2.16.4", "2.17.0", "2.17.1",
         ];
         let expected_owned: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
         // Say WHICH versions differ, not just that they do. This assertion has

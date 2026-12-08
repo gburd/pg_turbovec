@@ -1799,21 +1799,22 @@ pub fn am_lookup_for_mutation(
     };
     let arc = arc.clone();
     if entry.relfilenode != expected_relfile {
-        // The relfile was rebuilt out from under this cache entry
-        // (REINDEX keeps the index `rel_oid` but assigns a new
-        // relfilenode; TRUNCATE likewise). A dirty entry's unflushed
-        // mutations reference the OLD relfile's slot order, so splicing
-        // them onto the freshly-rebuilt relfile would re-introduce
-        // stale ids. The pre-fix branch kept and served the dirty
-        // entry here ("impossible in practice -- we don't reindex our
-        // own index mid-aminsert"), but a long-lived pooled backend
-        // whose transaction spans a REINDEX makes exactly that happen.
-        // Drop the entry unconditionally and reload from the current
-        // relfile, dirty or not: a mutation targeting a relfile that no
-        // longer exists must never be preserved. (`ambuild` also purges
-        // the entry on rebuild; this is the matching read-side guard.)
-        g.remove(&key);
-        return None;
+        // The index has new storage.  A clean entry describes the old
+        // storage: drop it and reload.  A dirty entry exists only within
+        // this backend's current transaction, and every rebuild from the
+        // heap in it (REINDEX, TRUNCATE, a table rewrite) ran `ambuild`,
+        // which drops the entry (REPACK (CONCURRENTLY) cannot run in a
+        // transaction that holds one; see `xact::flush_target`).  So a
+        // dirty entry that is still here saw
+        // its storage COPIED (`ALTER INDEX ... SET TABLESPACE`): the copy
+        // has the old content and lacks this transaction's pending rows.
+        // Dropping the entry would lose those rows; follow the storage
+        // instead.  The commit-time flush splices them in by id.
+        if !entry.dirty {
+            g.remove(&key);
+            return None;
+        }
+        entry.relfilenode = expected_relfile;
     }
     if entry.persist.is_none() {
         // A mutable entry without a persist mirror would be a knn
@@ -2057,6 +2058,9 @@ pub struct DirtyEntry {
     pub key: CacheKey,
     pub index: Arc<RwLock<IdMapIndex>>,
     pub persist: PersistState,
+    /// The relfilenode the entry was loaded from: the storage its pending
+    /// rows belong to (see `xact::flush_target`).
+    pub relfilenode: u32,
 }
 
 /// Snapshot every currently-dirty AM-path entry. Does **not**
@@ -2085,6 +2089,7 @@ pub fn drain_dirty() -> Vec<DirtyEntry> {
             key: *k,
             index: a.clone(),
             persist: p.clone(),
+            relfilenode: e.relfilenode,
         });
     }
     out
@@ -2194,6 +2199,7 @@ pub(crate) fn abort_subxact(
     my_subid: pg_sys::SubTransactionId,
 ) -> Vec<(Arc<RwLock<IdMapIndex>>, Vec<u64>)> {
     let mut g = CACHE.lock();
+    restore_displaced(&mut g, my_subid);
     let mut removals = Vec::new();
     let mut evict = Vec::new();
     for (k, e) in g.iter_mut() {
@@ -2320,6 +2326,83 @@ pub(crate) unsafe fn rebase_dirty_entry(index_relation: pg_sys::Relation, key: C
 pub fn invalidate(rel_oid: pg_sys::Oid) {
     let mut g = CACHE.lock();
     g.retain(|k, _| k.rel_oid != rel_oid);
+}
+
+/// Dirty entries an index rebuild displaced, tagged with the top-level
+/// transaction and the subtransaction the rebuild ran in (see
+/// [`invalidate_for_rebuild`]).
+static DISPLACED: LazyLock<Mutex<Vec<Displaced>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+struct Displaced {
+    xid: pg_sys::TransactionId,
+    subid: pg_sys::SubTransactionId,
+    key: CacheKey,
+    entry: Entry,
+}
+
+/// Drop `rel_oid`'s entries before `ambuild` rebuilds its storage from the
+/// heap (REINDEX, TRUNCATE, a table rewrite).
+///
+/// A dirty entry holds rows this transaction inserted and has not yet
+/// written.  The rebuild picks them up from the heap (or, after TRUNCATE,
+/// rightly leaves them out), so they must not be written on top of it.  But
+/// if the subtransaction that ran the rebuild rolls back, the old storage
+/// comes back without them, so a dirty entry is set aside rather than
+/// dropped: [`abort_subxact`] puts it back, and the end of the top-level
+/// transaction discards it ([`discard_displaced`]).
+pub fn invalidate_for_rebuild(rel_oid: pg_sys::Oid) {
+    let (xid, subid) = unsafe {
+        (
+            pg_sys::GetTopTransactionIdIfAny(),
+            pg_sys::GetCurrentSubTransactionId(),
+        )
+    };
+    let mut g = CACHE.lock();
+    let keys: Vec<CacheKey> = g.keys().filter(|k| k.rel_oid == rel_oid).copied().collect();
+    let mut displaced = DISPLACED.lock();
+    for key in keys {
+        let Some(entry) = g.remove(&key) else {
+            continue;
+        };
+        // Only a subtransaction's rollback can undo the rebuild; an entry
+        // displaced at the top level (subtransaction id 1) is never restored.
+        if entry.dirty && subid != 1 {
+            displaced.push(Displaced {
+                xid,
+                subid,
+                key,
+                entry,
+            });
+        }
+    }
+}
+
+/// Forget every entry [`invalidate_for_rebuild`] set aside: the top-level
+/// transaction ended, so the rebuilds that displaced them either stuck or
+/// were rolled back along with the rows.
+pub fn discard_displaced() {
+    DISPLACED.lock().clear();
+}
+
+/// Put back, in `g`, the entries displaced by a rebuild inside the aborted
+/// subtransaction `my_subid` or one of its children.  For an index rebuilt
+/// more than once in that span, the earliest displaced entry wins: every
+/// later one was built on top of a rebuild that is being undone.
+fn restore_displaced(g: &mut HashMap<CacheKey, Entry>, my_subid: pg_sys::SubTransactionId) {
+    let xid = unsafe { pg_sys::GetTopTransactionIdIfAny() };
+    let mut displaced = DISPLACED.lock();
+    let mut restored: HashSet<CacheKey> = HashSet::new();
+    let mut kept = Vec::with_capacity(displaced.len());
+    for d in displaced.drain(..) {
+        if d.xid != xid || d.subid < my_subid {
+            kept.push(d);
+            continue;
+        }
+        if restored.insert(d.key) {
+            g.insert(d.key, d.entry);
+        }
+    }
+    *displaced = kept;
 }
 
 /// Drop the entire cache. Used by tests.

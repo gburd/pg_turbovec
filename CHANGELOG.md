@@ -4,6 +4,77 @@ All notable changes to `pg_turbovec` are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.17.1] — 2026-12-08
+
+PATCH: **DDL after an insert in the same transaction no longer loses the
+row from the index or fails the COMMIT, and PostgreSQL 19's `REPACK
+(CONCURRENTLY)` works on a table that takes writes.**  No wire-format change
+(`MetaPageData::version` stays **8**), no SQL-surface change, no scoring
+change, no REINDEX.
+
+The 2- and 4-bit index kinds (flat and IVF) write a transaction's inserted
+rows to the index at COMMIT.  Each fix below is a way DDL in the same
+transaction could leave that write with the wrong storage, or none.  1-bit
+indexes write at insert time and were not affected by any of them.
+
+### Fixed
+
+- **`REPACK (CONCURRENTLY)` failed with `could not open relation with OID
+  <n>` whenever another session wrote to the table during it** (PostgreSQL
+  19, reported 2026-12-07 against 2.17.0).  REPACK replays concurrent
+  changes into a transient copy of each index (`<idx>_repacknew`), swaps the
+  copy's storage into the original index and drops the copy, all before its
+  own commit, so the replayed rows were still pending under the dropped
+  copy's OID.  The commit-time write now finds the turbovec index that took
+  over that storage in this transaction (it must hold AccessExclusiveLock on
+  it, and exactly one may qualify) and writes the rows there.  No corruption
+  resulted: the failed REPACK rolled back and left the original index
+  intact.
+- **`BEGIN; INSERT ...; DROP INDEX <turbovec index>; COMMIT` failed the same
+  way, on every PostgreSQL major**, as did `DROP EXTENSION pg_turbovec
+  CASCADE` after an insert.  The commit now skips the dropped index.
+- **`ALTER TABLE ... ALTER COLUMN ... TYPE` that keeps an index's storage
+  (for example, changing the column to a domain over its type) failed the
+  same way** after an insert in the same transaction: PostgreSQL drops the
+  index and re-creates it on the same storage.  The rows now go to the
+  re-created index.
+- **`INSERT; ALTER INDEX ... SET TABLESPACE; INSERT` in one transaction
+  dropped the rows inserted before the move from the index** while the table
+  committed them (since 2.15.2).  The move copies the index's storage, and
+  the copy lacks the pending rows; the second insert treated the new storage
+  as a rebuild and discarded them.  A rebuild from the heap (REINDEX,
+  TRUNCATE, a table rewrite) already discards them at build time, so a
+  pending entry now follows its index to new storage instead.
+- **A REINDEX or TRUNCATE inside a savepoint that rolled back dropped the
+  rows inserted before the savepoint from the index.**  The rebuild
+  discarded the pending rows, and the rollback restored the old storage,
+  which never had them.  A rebuild now sets the pending rows aside, and a
+  rollback of its savepoint puts them back.
+
+### Testing
+
+- `tests/e2e/07_drop_index_in_xact.sh` (every major): DROP INDEX, DROP
+  EXTENSION, ALTER COLUMN TYPE keeping the storage (asserted), SET
+  TABLESPACE with and without a later insert, REINDEX and TRUNCATE rolled
+  back to a savepoint, and a plain REINDEX, each after an insert in the same
+  transaction.  Each case checks that the rows are findable and that the
+  index holds one entry per table row.
+- `tests/e2e/08_repack_concurrently.sh` (PostgreSQL 19+), and
+  `benches/corruption-repro/repack_concurrently.sh`: REPACK (CONCURRENTLY)
+  while a second session commits an UPDATE and an INSERT during the heap
+  copy or index build.  Both fail unless REPACK replayed the first write
+  (the row's `xmin` changes to REPACK's transaction), so they cannot pass
+  without exercising the replay.
+- `benches/corruption-repro/repack_concurrently_soak.sh`: REPACK
+  (CONCURRENTLY) in a loop under four concurrent INSERT/UPDATE/DELETE
+  writers.  After every round, an exhaustive index scan must reach every
+  live row, sampled rows must be their own top-1, and `turbovec_check` must
+  be clean.  On 2.17.0 the first REPACK fails; on 2.17.1, 10 rounds pass for
+  flat and IVF.
+- pg_tests `mutation_lookup_follows_new_storage_only_when_dirty` (replaces
+  the 2.15.2 test, which asserted the old behaviour) and
+  `subxact_rollback_of_a_rebuild_keeps_the_rows_inserted_before_it`.
+
 ## [2.17.0] — 2026-12-01
 
 MINOR: **a filter column for `WHERE col = v`**, and **a cancellable IVF

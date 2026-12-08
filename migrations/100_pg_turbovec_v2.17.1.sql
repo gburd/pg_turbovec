@@ -1,0 +1,12 @@
+-- pg_turbovec v2.17.1
+--
+-- PATCH: a transaction that inserted into a table and then dropped one of
+-- its turbovec indexes failed at COMMIT with "could not open relation with
+-- OID <n>", and PostgreSQL 19's REPACK (CONCURRENTLY) failed the same way
+-- whenever another session wrote to the table during it.  The commit-time
+-- write now skips a dropped index and, for REPACK, writes the replayed rows
+-- into the index that took over the dropped copy's storage.
+--
+-- No wire-format change (v8), no SQL-surface change, no scoring change.
+-- ALTER EXTENSION pg_turbovec UPDATE TO '2.17.1' is sufficient.
+-- Intentionally empty apart from this comment.

@@ -2079,9 +2079,6 @@ mod tests {
         );
     }
 
-    /// Same sample + same lists ⇒ byte-identical centroids. The
-    /// determinism anchor.
-    #[test]
     /// Z6: bounding the Lloyd `cross` matrix must not change the result.
     ///
     /// `cross` was sized `n_sample * lists`, which is QUADRATIC in `lists`
@@ -2225,6 +2222,26 @@ mod tests {
         );
     }
 
+    /// A cancel must stop training with either trainer, at the first poll.
+    #[test]
+    fn train_kmeans_cancellable_stops_when_asked() {
+        let (dim, n, lists) = (8, 2000, 16);
+        let sample: Vec<f32> = (0..n * dim).map(|i| (i as f32 * 0.37).sin()).collect();
+        for trainer in [Trainer::Lloyd, Trainer::Emeans { epochs: 4 }] {
+            let polls = std::sync::atomic::AtomicUsize::new(0);
+            let stop = || {
+                polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            };
+            let model = train_kmeans_cancellable(&sample, n, lists, dim, trainer, &stop);
+            assert!(model.is_none(), "{trainer:?} ignored the cancel");
+            assert_eq!(polls.into_inner(), 1, "{trainer:?} went on after it");
+        }
+    }
+
+    /// Same sample + same lists ⇒ byte-identical centroids. The
+    /// determinism anchor.
+    #[test]
     fn kmeans_deterministic() {
         let dim = 8;
         let n = 300;

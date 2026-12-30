@@ -497,9 +497,100 @@ unsafe fn warn_fallback(index_rel: pg_sys::Relation, heap_attno: i16, why: Fallb
     );
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "pg_test"))]
+#[pgrx::pg_schema]
 mod tests {
     use super::*;
+    use crate::tests::{
+        assert_distinct_ids, assert_same_ids, fetch_ids, filter_exact_topk, filter_make_corpus,
+        use_turbovec,
+    };
+
+    fn last_report() -> (FilterMode, u64) {
+        LAST_REPORT.with(|r| (r.borrow().mode, r.borrow().matches))
+    }
+
+    /// Build `WITH (<with>)` with a filter column over `filter_make_corpus`,
+    /// then query tenant 7 (100 of 4,000 rows, spread over every cell) with
+    /// two probes.  The exact path must return the heap's filtered top-10;
+    /// the masked path must return ten rows of tenant 7.  Returns the cache
+    /// entry variant that served the scans.
+    fn check_filtered(table: &str, with: &str) -> &'static str {
+        use_turbovec();
+        filter_make_corpus(table);
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} \
+             USING turbovec (emb vec_cosine_ops, tenant) WITH ({with})"
+        ))
+        .unwrap();
+        let q = format!("(SELECT emb FROM {table} WHERE id = 1234)");
+        let want = filter_exact_topk(table, 7, &q, 10);
+        Spi::run("SET enable_seqscan = off").unwrap();
+        Spi::run("SET enable_bitmapscan = off").unwrap();
+        Spi::run("SET turbovec.probes = 2").unwrap();
+        crate::cache::invalidate_all();
+        let sql = format!("SELECT id FROM {table} WHERE tenant = 7 ORDER BY emb <=> {q} LIMIT 10");
+
+        let got = fetch_ids(&sql);
+        assert_eq!(last_report(), (FilterMode::Exact, 100), "{with}");
+        assert_same_ids(&got, &want, with);
+
+        // The masked path needs more matches than candidates; the rerank floor
+        // alone gives a 1-bit scan 512 candidates.
+        Spi::run("SET turbovec.filter_exact_max = 0").unwrap();
+        Spi::run("SET turbovec.hi_dim_rerank = off").unwrap();
+        let got = fetch_ids(&sql);
+        assert_eq!(last_report(), (FilterMode::Masked, 100), "{with}");
+        assert_eq!(got.len(), 10, "{with}: masked path returned {got:?}");
+        assert!(got.iter().all(|id| id % 40 == 7), "{with}: {got:?}");
+        assert_distinct_ids(&got);
+
+        let oid = Spi::get_one::<pg_sys::Oid>(&format!("SELECT '{table}_idx'::regclass::oid"));
+        crate::cache::am_entry_variant(oid.unwrap().unwrap()).unwrap()
+    }
+
+    /// Out-of-core IVF gathers and masks cells in its own search function.
+    #[pg_test]
+    fn filter_column_out_of_core_ivf() {
+        Spi::run("SET turbovec.out_of_core = on").unwrap();
+        assert_eq!(check_filtered("fc_ooc", "bit_width = 4, lists = 64"), "ooc");
+    }
+
+    #[pg_test]
+    fn filter_column_onebit_flat() {
+        assert_eq!(check_filtered("fc_bq", "bit_width = 1"), "bq");
+    }
+
+    #[pg_test]
+    fn filter_column_onebit_ivf() {
+        assert_eq!(check_filtered("fc_bqi", "bit_width = 1, lists = 64"), "bq");
+    }
+
+    /// Past `turbovec.filter_max_matches` the executor filters after the
+    /// vector search: the rows are still correct.
+    #[pg_test]
+    fn filter_column_over_max_matches_post_filters() {
+        use_turbovec();
+        filter_make_corpus("fc_max");
+        Spi::run(
+            "CREATE INDEX fc_max_idx ON fc_max \
+             USING turbovec (emb vec_cosine_ops, tenant) WITH (bit_width = 4)",
+        )
+        .unwrap();
+        let q = "(SELECT emb FROM fc_max WHERE id = 1234)";
+        let want = filter_exact_topk("fc_max", 7, q, 10);
+        Spi::run("SET enable_seqscan = off").unwrap();
+        Spi::run("SET enable_bitmapscan = off").unwrap();
+        Spi::run("SET turbovec.search_k = 4000").unwrap();
+        for (max, mode) in [(99, FilterMode::PostFilter), (100, FilterMode::Exact)] {
+            Spi::run(&format!("SET turbovec.filter_max_matches = {max}")).unwrap();
+            let got = fetch_ids(&format!(
+                "SELECT id FROM fc_max WHERE tenant = 7 ORDER BY emb <=> {q} LIMIT 10"
+            ));
+            assert_eq!(last_report().0, mode, "filter_max_matches = {max}");
+            assert_same_ids(&got, &want, "filter_max_matches");
+        }
+    }
 
     #[test]
     fn tid_id_matches_pgrx_encoding() {

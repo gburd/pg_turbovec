@@ -2527,3 +2527,67 @@ mod reservoir_tests {
         }
     }
 }
+
+#[cfg(any(test, feature = "pg_test"))]
+#[pgrx::pg_schema]
+mod tests {
+    use super::*;
+    use crate::tests::{filter_make_corpus, use_turbovec};
+
+    /// Build an IVF index with a cancel already pending and interrupts held.
+    /// Holding them keeps the heap scan's `CHECK_FOR_INTERRUPTS` from raising
+    /// first, so only the training poll can stop the build, and it reports
+    /// that with its own message.  PostgreSQL's error recovery clears both
+    /// the pending cancel and the hold.
+    fn build_with_pending_cancel(table: &str, with: &str) {
+        use_turbovec();
+        filter_make_corpus(table);
+        unsafe {
+            pg_sys::InterruptHoldoffCount += 1;
+            pg_sys::QueryCancelPending = 1;
+            pg_sys::InterruptPending = 1;
+        }
+        Spi::run(&format!(
+            "CREATE INDEX ON {table} USING turbovec (emb vec_cosine_ops) WITH ({with})"
+        ))
+        .unwrap();
+        unsafe {
+            pg_sys::InterruptPending = 0;
+            pg_sys::QueryCancelPending = 0;
+            pg_sys::InterruptHoldoffCount -= 1;
+        }
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "coarse training was cancelled")]
+    fn ivf_build_polls_for_interrupts() {
+        build_with_pending_cancel("ivf_cancel", "bit_width = 4, lists = 16");
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "coarse training was cancelled")]
+    fn onebit_ivf_build_polls_for_interrupts() {
+        Spi::run("SET turbovec.ivf_use_emeans = off").unwrap();
+        build_with_pending_cancel("bqi_cancel", "bit_width = 1, lists = 16");
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "not on a ColBERT index")]
+    fn filter_column_refused_on_colbert() {
+        use_turbovec();
+        Spi::run("CREATE TABLE fc_cb (id bigint, tokens vector[])").unwrap();
+        Spi::run("CREATE INDEX ON fc_cb USING turbovec (tokens vec_colbert_ops, id)").unwrap();
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "not on a graph index")]
+    fn filter_column_refused_on_graph() {
+        use_turbovec();
+        filter_make_corpus("fc_gr");
+        Spi::run(
+            "CREATE INDEX ON fc_gr USING turbovec (emb vec_cosine_ops, tenant) \
+             WITH (graph = true)",
+        )
+        .unwrap();
+    }
+}

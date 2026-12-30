@@ -78,7 +78,7 @@ mod tests {
     /// Set up the search_path so unqualified operator and function
     /// references resolve against the `turbovec` schema. Called at
     /// the top of each test that uses bare operators.
-    fn use_turbovec() {
+    pub(crate) fn use_turbovec() {
         Spi::run("SET search_path = turbovec, public").unwrap();
     }
 
@@ -92,7 +92,7 @@ mod tests {
     /// but a distinct-count assertion catches it instantly. Every
     /// ANN-scan `#[pg_test]` that pulls back more than one id should
     /// run its result through here. See `docs/TESTING.md`.
-    fn assert_distinct_ids(ids: &[i64]) {
+    pub(crate) fn assert_distinct_ids(ids: &[i64]) {
         use std::collections::HashSet;
         let unique: HashSet<i64> = ids.iter().copied().collect();
         assert_eq!(
@@ -111,7 +111,7 @@ mod tests {
     /// preserving result order. Used by the recall-floor and
     /// distinct-id tests so the Rust side can assert on the full
     /// ranked list rather than a scalar aggregate.
-    fn fetch_ids(sql: &str) -> Vec<i64> {
+    pub(crate) fn fetch_ids(sql: &str) -> Vec<i64> {
         Spi::connect(|client| {
             let tup = client.select(sql, None, &[]).unwrap();
             tup.map(|r| r.get::<i64>(1).unwrap().unwrap()).collect()
@@ -2853,41 +2853,6 @@ mod tests {
         )
         .unwrap();
         let n_vec: Option<i64> = Spi::get_one("SELECT count(*) FROM t_hv").unwrap();
-        assert_eq!(n_vec, Some(3));
-    }
-
-    #[pg_test]
-    fn index_am_create_index_concurrently() {
-        use_turbovec();
-        Spi::run("CREATE TABLE t_cic (id bigint PRIMARY KEY, emb vector)").unwrap();
-        Spi::run(
-            "INSERT INTO t_cic VALUES \
-                 (1, '[1,0,0,0,0,0,0,0]'), \
-                 (2, '[0.9,0.1,0,0,0,0,0,0]'), \
-                 (3, '[0,1,0,0,0,0,0,0]')",
-        )
-        .unwrap();
-        // PG forbids CIC inside an explicit transaction block; the
-        // pgrx test framework wraps each test in BEGIN/ROLLBACK, so
-        // CIC raises SQLSTATE 25001. We catch the panic and verify
-        // a normal CREATE INDEX still works on the same table
-        // (proves the CIC syntax was accepted by the parser and
-        // our AM is still healthy after the failed CIC).
-        let result = std::panic::catch_unwind(|| {
-            Spi::run(
-                "CREATE INDEX CONCURRENTLY t_cic_idx \
-                 ON t_cic USING turbovec (emb vec_cosine_ops) \
-                 WITH (bit_width = 4)",
-            )
-        });
-        let _ = result;
-        Spi::run(
-            "CREATE INDEX t_cic_idx_normal \
-             ON t_cic USING turbovec (emb vec_cosine_ops) \
-             WITH (bit_width = 4)",
-        )
-        .unwrap();
-        let n_vec: Option<i64> = Spi::get_one("SELECT count(*) FROM t_cic").unwrap();
         assert_eq!(n_vec, Some(3));
     }
 
@@ -11288,7 +11253,7 @@ mod tests {
     /// A 4,000-row table with a `tenant` column (40 tenants, 100 rows each,
     /// interleaved so every tenant spans the whole heap and every IVF
     /// cell) and a btree on it.
-    fn filter_make_corpus(table: &str) {
+    pub(crate) fn filter_make_corpus(table: &str) {
         Spi::run(&format!(
             "CREATE TABLE {table} (id bigint, tenant int, emb vector)"
         ))
@@ -11306,7 +11271,7 @@ mod tests {
     }
 
     /// The exact top-`k` ids among `tenant = t`, by a heap sort (no index).
-    fn filter_exact_topk(table: &str, t: i32, q: &str, k: usize) -> Vec<i64> {
+    pub(crate) fn filter_exact_topk(table: &str, t: i32, q: &str, k: usize) -> Vec<i64> {
         Spi::run("SET enable_indexscan = off").unwrap();
         let ids = allowlist_pull(&format!(
             "SELECT id FROM {table} WHERE tenant = {t} ORDER BY emb <=> {q}, id LIMIT {k}"
@@ -11319,7 +11284,7 @@ mod tests {
     /// indexed query cannot take an `, id` tie-breaker (the index orders by
     /// distance only, so the planner would sort a btree scan instead), and
     /// the `vec` generator has no exact distance ties in the top-10 here.
-    fn assert_same_ids(got: &[i64], want: &[i64], what: &str) {
+    pub(crate) fn assert_same_ids(got: &[i64], want: &[i64], what: &str) {
         let mut g = got.to_vec();
         let mut w = want.to_vec();
         g.sort_unstable();

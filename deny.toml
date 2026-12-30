@@ -1,0 +1,25 @@
+# cargo-deny configuration: `cargo deny check` (CI job `cargo-deny`).
+[advisories]
+# A yanked crate still builds from Cargo.lock; warn rather than block on it.
+yanked = "warn"
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+# pgrx and gemm pull in several majors of the same crates.
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/gburd/turbovec.git"]

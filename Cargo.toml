@@ -69,13 +69,11 @@ turbovec = { git = "https://github.com/gburd/turbovec.git", rev = "e3d6bb559f611
 parking_lot = "0.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-thiserror = "2.0"
 rand = "0.8"
 # Seeded deterministic RNG for IVF k-means (IVF_SEED), mirroring
 # turbovec's ChaCha8Rng rotation precedent. Already in the tree
 # transitively via rand 0.8; pinned to 0.3 to match.
 rand_chacha = "0.3"
-libc = "0.2"
 half = { version = "2.4", features = ["serde"] }
 # Already in the tree transitively (faer/gemm stack pulls it in via
 # turbovec); declared directly so ambuild can size a bounded rayon

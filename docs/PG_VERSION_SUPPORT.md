@@ -28,10 +28,8 @@ C-ABI shape differences the extension shims.
 > always fetches the latest point release for major `N` at run
 > time, so these patch versions drift upward on their own — re-run
 > `bash scripts/drift-check.sh` and check the latest CI log rather
-> than trusting this table blindly. The one ignored test
-> (`src/index/ivf.rs`, `ivf_batch_speedup`) is a perf-only timing
-> comparison, not a correctness gate; it's `#[ignore]`d deliberately
-> on every PG version, not a skip specific to any one of them.
+> than trusting this table blindly. The ignored tests are timing
+> comparisons, not correctness gates, on every PG version.
 
 > The out-of-core IVF build (v1.12.0+) uses PG's `BufFile` temp-file
 > API, whose signatures differ across majors (`BufFileReadExact` is

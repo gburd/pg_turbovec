@@ -8,13 +8,21 @@ restricted-superuser role model). It is vendor-neutral: it describes the
 
 ## Durability and replication
 
-- **All index state is WAL-logged via `GenericXLog`.** There are no
-  `log_newpage`, `XLogInsert`, `smgrwrite`, `smgrextend`, `PageSetLSN`, or
-  `FlushRelationBuffers` call sites — durability goes 100% through the generic
-  WAL interface. This is enforced mechanically by `scripts/drift-check.sh`
-  (§ 11a), so it cannot silently regress.
+- **All index state is WAL-logged with core record types**, so a server needs no
+  extension code to replay it. The main fork is written only through
+  `GenericXLog`. There is one other call: `log_newpage_buffer`, for the single
+  init-fork page of an `UNLOGGED` index, because generic WAL writes no record
+  for an unlogged relation. It emits the same full-page image (`XLOG_FPI`) that
+  the built-in index AMs emit for their unlogged indexes. The extension calls no
+  `XLogInsert`, `smgrwrite`, `smgrextend`, `PageSetLSN`, or
+  `FlushRelationBuffers`. `scripts/drift-check.sh` (§ 11a) fails on any of these
+  outside that one line.
 - Index state therefore **replicates to physical standbys** like any other
-  relation, and standby queries return the same results as the primary.
+  relation. One difference from the primary: on the primary a lock keeps a scan
+  from loading the index while a commit rewrites it, and WAL replay does not
+  take that lock. An attempt to provoke a wrong result this way found none, but
+  nothing rules it out. If a scan on a standby reports a corrupt index, retry it,
+  and run `turbovec.turbovec_check()` on the primary, before a REINDEX.
 - **No extension-managed files outside the relation.** All index data lives in
   the index relfile (main fork) and is read through PostgreSQL's shared-buffer
   cache; there is no side-table, no `mmap`, and no on-disk state the platform's
@@ -57,9 +65,9 @@ restricted-superuser role model). It is vendor-neutral: it describes the
   internally uninterruptible (the whole-corpus distance computation happens in
   one call into the Postgres-free `turbovec` crate). Finer-grained polling
   inside that call needs a block-scoring API from the kernel crate and is
-  tracked follow-up work. In practice, prefer the IVF (`WITH (lists = N)`) or
-  graph (`WITH (graph = true)`) kinds for large corpora, both because they are
-  sublinear and because their scan paths are more finely cancellable.
+  tracked follow-up work. In practice, prefer the IVF kind
+  (`WITH (lists = N)`) for large corpora: it is sublinear, and its scan is more
+  finely cancellable.
 
 ## Memory and insert cost model
 
@@ -82,8 +90,7 @@ restricted-superuser role model). It is vendor-neutral: it describes the
 - Parallel index build across maintenance workers is **not** enabled
   (`amcanparallel = false`); the build parallelizes internally via a rayon pool.
 - `turbovec.build_parallelism` sizes that pool (default derived from
-  `max_parallel_maintenance_workers`); `turbovec.graph_build_partitions` sizes
-  the partitioned parallel graph build. Size maintenance windows for large
+  `max_parallel_maintenance_workers`). Size maintenance windows for large
   corpora accordingly and consult `CHANGELOG.md` / `docs/BENCHMARKS.md` for
   representative build wall-clock at scale.
 
@@ -104,14 +111,10 @@ restricted-superuser role model). It is vendor-neutral: it describes the
 
 - `turbovec.index_is_degraded(regclass)` reports whether an IVF index has
   fallen back to a flat O(n) scan.
-- `turbovec.warn_on_rebuild` surfaces the per-backend one-time costs the v7
-  codes-deduplication design incurs (the `pack::repack` recompute at
-  index-open).
+- `turbovec.warn_on_rebuild` is deprecated and has no effect.
 
 ## Supported PostgreSQL versions
 
-PostgreSQL 13–18 are fully supported; 19 (beta) is experimental on the 1.28.x
-line. See `docs/PG_VERSION_SUPPORT.md`. On a managed platform that packages
-`cargo-pgrx` only up to 0.18.x, the **1.27.x line** (pinned to pgrx 0.17.0)
-builds with the platform's stock `cargo-pgrx` and carries the same
-correctness fixes; the 1.28.x line (pgrx 0.19.1 / Rust 1.96) adds PG19.
+PostgreSQL 13 to 19. See [`PG_VERSION_SUPPORT.md`](PG_VERSION_SUPPORT.md). The
+build needs the cargo-pgrx version pinned in `Cargo.toml`, which can be newer
+than the one a platform packages.

@@ -121,8 +121,7 @@ to-query ranking).
 
 ## Test plan (Phase 5)
 
-Once the scaffold compiles and `cargo pgrx test pg17 --features
-experimental_index_am` boots a cluster, the minimum acceptance
+Once the scaffold compiles and `cargo pgrx test pg16` boots a cluster, the minimum acceptance
 suite is:
 
 1. `CREATE INDEX docs_emb_idx ON docs USING turbovec (embedding

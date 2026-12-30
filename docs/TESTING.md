@@ -16,8 +16,7 @@ bash tests/e2e/run.sh "$(cargo pgrx info pg-config pg16)"   # end-to-end
 bash scripts/drift-check.sh   # project-level invariants (docs vs code)
 ```
 
-CI runs `cargo pgrx test pg<N>` and `tests/e2e/run.sh` for N in 13..=19
-(see `docs/CI.md`).
+CI runs both for every supported major (see `docs/CI.md`).
 
 ## What `#[pg_test]` cannot see, and the end-to-end suite
 
@@ -49,6 +48,15 @@ server log shows a crashed backend.  Subtransactions themselves ARE
 reachable from a `#[pg_test]` (a PL/pgSQL `EXCEPTION` block, or
 `BeginInternalSubTransaction`), so the savepoint undo also has unit tests
 (`subxact_*` in `src/lib.rs`).
+
+Later cases use the same means for more: crash recovery of every index kind
+(11), concurrent writers and VACUUM compared with a rebuilt index (12), upgraded
+against fresh catalogs (13), and `CREATE INDEX CONCURRENTLY` under writes (14).
+
+**`turbovec_check` cannot see a row in the wrong place.**  An entry stored in the
+wrong IVF cell, or encoded with the wrong bit width, passes it, and a search of
+every cell can still find the row.  Compare with a freshly built index at the
+DEFAULT settings, as case 12 does.
 
 Add a case to `tests/e2e/` whenever a fix depends on commit, a second
 session, or a restart.
@@ -108,15 +116,13 @@ recall happens to be.
 - **Iterative scan** — refill correctness, `max_scan_tuples` ceiling,
   `iterative_scan = off` single-batch behaviour, and **no duplicate
   TIDs across refill batches**.
-- **Index lifecycle** — REINDEX, CREATE INDEX CONCURRENTLY, VACUUM /
+- **Index lifecycle** — REINDEX, VACUUM /
   `ambulkdelete` dead-tuple removal, parallel vs serial build
   equivalence (same ranked top-k, same relfile size).
 - **Wire-format stability** — `wire_format_version_is_stable`
-  (`EXPECTED_WIRE_FORMAT_VERSION = 6`) and the legacy-meta
-  `ambeginscan` error paths (`is_legacy_v{1,2}` → clear `ERROR` with a
-  `REINDEX` hint; `is_legacy_v{3,4,5}` are deliberately always-false
-  because v3→v4 IVF, v4→v5 ColBERT, and v5→v6 graph are all ADDITIVE
-  per index kind — an older single-vector index decodes unchanged).
+  (`EXPECTED_WIRE_FORMAT_VERSION`) and the legacy-meta `ambeginscan`
+  error path (an index older than wire v8 gives a clear `ERROR` with a
+  `REINDEX` hint).
 - **Upgrade matrix** — `migration_files_cover_documented_versions`
   cross-checks `migrations/` against the documented release history.
 
@@ -164,28 +170,24 @@ the trigger for the host/QEMU validation above.
 
 The matrix tests each PG version independently (build-on-N,
 read-on-N). It does **not** test build-on-16 / read-on-17. The
-on-disk format is PG-version-independent and wire-format-stable
-(`MetaPageData::version = 6` since v1.23.0 — additive per kind: a
-single-vector index still emits 4, ColBERT 5, graph 6; was 3 for
-v1.4.0–v1.9.x), so this is low risk, but it
-is not directly asserted.
+on-disk format does not depend on the PostgreSQL version, so this is
+low risk, but it is not directly asserted.  Nor does any test read an
+index built by an older pg_turbovec: 13_upgrade.sh upgrades old SQL
+with the current library.
 
 ### (d) Concurrency / races
 
-Beyond the existing CREATE INDEX CONCURRENTLY test and the
-parallel-vs-serial build equivalence test, the suite does not stress
-concurrent insert/scan/vacuum interleavings. The pgrx harness runs
-each test in a single backend, so true multi-backend race coverage
-would need an external harness (see `benches/sql/`).
+`tests/e2e/12_churn_matches_rebuild.sh` runs two writers that delete, VACUUM
+and insert beside a reader for a few seconds per index kind, and
+`14_create_index_concurrently.sh` builds under writes.  A race with a window of
+microseconds needs longer: `benches/corruption-repro/` has soaks to run by hand,
+for example `am_version_soak.sh`.
 
 ## The "ignored" tests are not skipped tests
 
-`cargo pgrx test` reports a number of **ignored** entries. These are
-` ```ignore ` doctests — SQL usage examples embedded in `///` doc
-comments that are not valid standalone Rust and so are marked
-`ignore`. They are documentation, not disabled tests. Nothing in the
-real test suite is being silently skipped; the `ignored` count is
-purely these doc-comment SQL snippets.
+`cargo pgrx test` reports six **ignored** tests.  They print timings, assert
+nothing about correctness, and are run by hand with
+`-- --ignored --nocapture`.
 
 ---
 

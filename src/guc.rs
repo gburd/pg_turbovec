@@ -4,30 +4,8 @@
 //! can be set per-session (`SET turbovec.bit_width_default = 2;`) or
 //! in `postgresql.conf`.
 //!
-//! | GUC                              | Type | Default | Range          |
-//! |----------------------------------|------|---------|----------------|
-//! | `turbovec.bit_width_default`     | int  | 4       | 2..=4          |
-//! | `turbovec.cache_size_mb`         | int  | 256     | 0..=65536      |
-//! | `turbovec.warn_on_rebuild`       | bool | true    | -              |
-//! | `turbovec.normalize_on_insert`   | bool | true    | -              |
-//! | `turbovec.search_k`              | int  | 32      | 1..=100000     |
-//! | `turbovec.probes`                | int  | 16      | 1..=65536      |
-//! | `turbovec.iterative_scan`        | enum | off     | off, relaxed_order |
-//! | `turbovec.max_scan_tuples`       | int  | 20000   | 1..=10_000_000 |
-//! | `turbovec.filter_max_matches`    | int  | 1000000 | 1..=i32::MAX   |
-//! | `turbovec.filter_exact_max`      | int  | 1024    | 0..=10_000_000 |
-//! | `turbovec.ivf_max_delta_pct`     | int  | 10      | 0..=100 |
-//! | `turbovec.build_parallelism`     | int  | 0       | 0..=128        |
-//! | `turbovec.scan_parallelism`      | int  | 0       | 0..=128        |
-//! | `turbovec.oversample`            | float| 1.0     | 1.0..=100.0    |
-//! | `turbovec.rerank_multiplier`     | float| 16.0    | 1.0..=1024.0   |
-//! | `turbovec.max_probes`            | int  | 64      | 1..=65536      |
-//! | `turbovec.out_of_core`           | enum | auto    | off, auto, on  |
-//! | `turbovec.coarse_graph`          | enum | auto    | off, auto, on  |
-//! | `turbovec.hi_dim_rerank`         | enum | auto    | off, auto, on  |
-//! | `turbovec.graph_build_partitions`| int  | -1      | -1 (auto), 0/1 (single-pass), N |
-//! | `turbovec.graph_ef`              | int  | 0       | 0 (auto), 1..=1_000_000 |
-//! | `turbovec.allowlist`             | str  | `""`    | CSV of bigint ids |
+//! `docs/PRODUCTION.md` § "Configuration GUCs" lists them all with their
+//! defaults and ranges; `scripts/drift-check.sh` checks that it is complete.
 
 use core::ffi::CStr;
 use std::ffi::CString;
@@ -37,6 +15,8 @@ use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
 
 pub static BIT_WIDTH_DEFAULT: GucSetting<i32> = GucSetting::<i32>::new(4);
 pub static CACHE_SIZE_MB: GucSetting<i32> = GucSetting::<i32>::new(256);
+/// Deprecated: nothing reads it.  Registered so that configurations that set it
+/// stay valid.
 pub static WARN_ON_REBUILD: GucSetting<bool> = GucSetting::<bool>::new(true);
 pub static NORMALIZE_ON_INSERT: GucSetting<bool> = GucSetting::<bool>::new(true);
 pub static SEARCH_K: GucSetting<i32> = GucSetting::<i32>::new(32);
@@ -803,10 +783,8 @@ pub fn register_gucs() {
 
     GucRegistry::define_bool_guc(
         c_str(b"turbovec.warn_on_rebuild\0"),
-        c_str(b"Emit a NOTICE when a turbovec index is materialised from the heap.\0"),
-        c_str(
-            b"Phase 2 turbovec indexes are rebuilt from the heap on first use after a server restart. Setting this on surfaces those events so operators can decide whether to issue an explicit REINDEX.\0",
-        ),
+        c_str(b"Deprecated, has no effect.\0"),
+        c_str(b"Accepted so that existing configurations stay valid.\0"),
         &WARN_ON_REBUILD,
         GucContext::Userset,
         GucFlags::default(),

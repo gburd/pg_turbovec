@@ -1,54 +1,58 @@
 # Contributing to pg_turbovec
 
-Thanks for your interest in `pg_turbovec`. This is a young project
-and every patch helps.
+Thanks for your interest in `pg_turbovec`.  Every patch helps.
 
 ## Development setup
 
-You need a Rust toolchain (≥ 1.85) and `cargo-pgrx` matching the
-version pinned in `Cargo.toml` (currently 0.17.0).
+You need Rust 1.96 or later and `cargo-pgrx` 0.19.4 exactly: cargo-pgrx refuses
+to build a crate that pins another pgrx version.  `scripts/drift-check.sh`
+compares both numbers with `Cargo.toml`.  The apt package list is the
+"install build deps" step of `.github/workflows/test.yml`; on NixOS, see
+[`docs/BUILDING.md`](docs/BUILDING.md).
 
 ```bash
-# One-time:
-cargo install --locked cargo-pgrx --version 0.17.0
-cargo pgrx init                # bootstraps a private PostgreSQL cluster
-                                # under ~/.pgrx for development
+# One-time.  The download builds a private PostgreSQL 16 under ~/.pgrx.
+cargo install --locked cargo-pgrx --version 0.19.4
+cargo pgrx init --pg16 download
+bash scripts/install-hooks.sh  # fmt, drift-check and compile checks on push
 
-# Build & install into the dev cluster:
-cargo pgrx install --release   # default Postgres major (pg17)
-cargo pgrx install --pg-config $(which pg_config)   # alternative
-
-# Open a psql session against the dev cluster:
-cargo pgrx run pg17
-
-# Inside psql:
-CREATE EXTENSION pg_turbovec;
-SELECT '[1, 2, 3]'::turbovec.tvector <=> '[3, 2, 1]'::turbovec.tvector;
+# Build, install into that PostgreSQL, and open psql on it:
+cargo pgrx run pg16
 ```
+
+```sql
+CREATE EXTENSION pg_turbovec;
+SELECT '[1, 2, 3]'::turbovec.vector OPERATOR(turbovec.<=>) '[3, 2, 1]'::turbovec.vector;
+```
+
+pg16 is the default feature; for another major, pass
+`--no-default-features --features pg<N>`.
 
 ## Testing
 
 ```bash
-# pgrx unit tests (boots a temp cluster).
-cargo pgrx test pg17
+cargo pgrx test pg16          # unit tests and #[pg_test]s in a temporary cluster
+bash scripts/drift-check.sh   # documents, versions and scripts against the code
 
-# Stand-alone Rust tests (parser / pure-function code paths).
-cargo test
+# End-to-end: commits, concurrent sessions, crashes, upgrades.
+PGC=$(cargo pgrx info pg-config pg16)
+cargo pgrx install --pg-config "$PGC" --no-default-features --features pg16
+bash tests/e2e/run.sh "$PGC"
 ```
 
-When you change the public SQL surface, regenerate the migration
-mirror so reviewers see the change:
+[`docs/TESTING.md`](docs/TESTING.md) says which kind of test can see which kind
+of bug.  CI also runs `cargo fmt --all -- --check`, the clippy command in
+`.github/workflows/test.yml`, shellcheck, and `cargo deny check`.
 
-```bash
-cargo pgrx schema --target-dir target/pgrx-schema \
-    > migrations/001_pg_turbovec_v0.1.0.sql
-```
+A change to the SQL surface needs a `sql/pg_turbovec--<from>--<to>.sql` upgrade
+script that produces what a fresh install has; `tests/e2e/13_upgrade.sh`
+compares the two.  A change to anything that writes the index needs the tests
+described in [`AGENTS.md`](AGENTS.md) § "Versioning policy".
 
 ## Commit style
 
 - Imperative subject ≤ 72 chars.
 - Body explains *what* and *why*, not *how*.
-- Reference the relevant Phase from `docs/ARCHITECTURE.md`.
 
 ## Coding conventions
 
@@ -56,7 +60,7 @@ cargo pgrx schema --target-dir target/pgrx-schema \
   there is a documented reason to be otherwise.
 - Distance accumulators are `f64`; outputs match pgvector's choice
   of `double precision` for distances and `f32` for elements of a
-  `tvector`.
+  `vector`.
 - Errors that should bubble to the SQL caller use `pgrx::error!`.
 - Dimension mismatches raise; never silently truncate.
 

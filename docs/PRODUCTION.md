@@ -62,15 +62,16 @@ latency carefully against your SLO.
 ```bash
 git clone https://codeberg.org/gregburd/pg_turbovec
 cd pg_turbovec
-git checkout v1.7.1
-cargo pgrx install --release --pg-config $(pg_config --bindir)/pg_config
+git checkout vX.Y.Z    # the release you want
+# pg<N> is the major of the PostgreSQL that pg_config belongs to.
+cargo pgrx install --release --pg-config "$(command -v pg_config)" \
+    --no-default-features --features pg17
 ```
 
 Prerequisites:
-- Rust 1.83+ (the let-else stabilisation cliff).
-- `cargo-pgrx` 0.17.0 — install with `cargo install --locked
-  cargo-pgrx --version 0.17.0` then `cargo pgrx init --pg17`
-  (or whichever PG version).
+- Rust and `cargo-pgrx` at the versions in
+  [`CONTRIBUTING.md`](../CONTRIBUTING.md), then
+  `cargo pgrx init --pg17 "$(command -v pg_config)"`.
 - LLVM/Clang for the bindgen step (`LIBCLANG_PATH` must point at
   `libclang.so`).
 - OpenBLAS for the SIMD inner loop. On non-NixOS hosts you may
@@ -407,14 +408,49 @@ combination not measured, though the vector sits inline as under `MAIN`).
 
 ## Configuration GUCs
 
+All 24 `turbovec.*` settings, with the defaults and ranges the library
+registers.  All of them can be set per session, per role, per database, or in
+`postgresql.conf`.
+
+| GUC | Type | Default | Range | What it does |
+|---|---|---|---|---|
+| `turbovec.allowlist` | string | empty | CSV of bigint | Restrict an `ORDER BY` scan to these heap TIDs |
+| `turbovec.bit_width_default` | int | 4 | 2 to 4 | Bits per dimension for an index created without `bit_width` |
+| `turbovec.build_parallelism` | int | 0 | 0 to 128 | Index build threads; 0 = `max_parallel_maintenance_workers` + 1 |
+| `turbovec.cache_size_mb` | int | 256 | 0 to 65536 | Index cache per backend; 0 = no cache |
+| `turbovec.coarse_graph` | enum | auto | off, auto, on | IVF: find the nearest cells through a graph instead of a linear scan |
+| `turbovec.filter_exact_max` | int | 1024 | 0 to 10000000 | Filter column: up to this many matches are all ranked exactly |
+| `turbovec.filter_max_matches` | int | 1000000 | 1 to 2147483647 | Filter column: past this many matches the filter runs after the search |
+| `turbovec.graph_build_partitions` | int | -1 | -1 to 4096 | Graph kind (deprecated): build shards; -1 = auto, 0 or 1 = one pass |
+| `turbovec.graph_ef` | int | 0 | 0 to 1000000 | Graph kind (deprecated): beam width; 0 = 512 |
+| `turbovec.hi_dim_rerank` | enum | auto | off, auto, on | Widen the exact rerank; auto = at 256 dimensions and up, and for 1-bit |
+| `turbovec.iterative_scan` | enum | off | off, relaxed_order | Search again with more candidates when a filter discards too many |
+| `turbovec.ivf_emeans_epochs` | int | 4 | 1 to 64 | IVF build: training passes of the e-means trainer |
+| `turbovec.ivf_max_delta_pct` | int | 10 | 0 to 100 | IVF: rows inserted since the build, as a percentage, before the index falls back to a flat scan |
+| `turbovec.ivf_use_emeans` | bool | on | | IVF build: e-means trainer; off = Lloyd k-means |
+| `turbovec.max_probes` | int | 64 | 1 to 65536 | IVF: most cells an iterative scan widens to |
+| `turbovec.max_scan_tuples` | int | 20000 | 1 to 10000000 | Most candidates one iterative scan examines |
+| `turbovec.normalize_on_insert` | bool | on | | Normalize vectors to unit length before indexing |
+| `turbovec.out_of_core` | enum | auto | off, auto, on | IVF: read only the probed cells; auto = when the codes exceed half of `cache_size_mb` |
+| `turbovec.oversample` | float | 1.0 | 1.0 to 100.0 | Multiplies the candidates per scan (`search_k`) |
+| `turbovec.probes` | int | 16 | 1 to 65536 | IVF: cells scanned per query |
+| `turbovec.rerank_multiplier` | float | 16.0 | 1.0 to 1024.0 | Size of the `hi_dim_rerank` window, as a multiple of the candidates per scan |
+| `turbovec.scan_parallelism` | int | 0 | 0 to 128 | Threads per scan; 0 = 1 |
+| `turbovec.search_k` | int | 32 | 1 to 100000 | Candidates per scan |
+| `turbovec.warn_on_rebuild` | bool | on | | Deprecated, has no effect |
+
+Tuning notes for the ones that matter most:
+
 ```sql
 -- Tune at session level; or set persistently in postgresql.conf.
 
--- Number of candidates the SIMD kernel scores per query. Higher =
--- better recall at the cost of latency. Default 100 gives recall@10
--- ~ 0.95 on dbpedia-1M. 500 gives ~ 0.99. 1000 gives ~ 0.999.
--- Sweep this against your recall SLO; latency scales linearly.
-SET turbovec.search_k = 100;
+-- Number of candidates the index returns per scan, which the
+-- executor then ranks by exact distance. Higher = better recall at
+-- the cost of latency, which scales linearly. On dbpedia-1M, 100
+-- gives recall@10 ~ 0.95, 500 ~ 0.99, 1000 ~ 0.999. Must be at least
+-- your LIMIT. At 256 dimensions and up, hi_dim_rerank (below)
+-- already widens it. Sweep it against your recall SLO.
+SET turbovec.search_k = 32;
 
 -- IVF cell probing (v1.10.0+, only for indexes built WITH (lists = N)).
 -- For an IVF index, amgettuple first coarse-searches the N cell
@@ -585,10 +621,12 @@ SET turbovec.oversample = 1.0;  -- 1.0 .. 100.0
 --
 -- This must NOT blanket-widen: at low dim recall already plateaus by
 -- search_k~=25, so widening there is pure latency tax. Hence a
--- DIM-AWARE floor: `auto` (the default) applies a candidate floor of
--- clamp(dim, 256..=1024) ONLY for indexes with dim >= 256, and only
+-- DIM-AWARE floor: `auto` (the default) applies a candidate floor
+-- ONLY for indexes with dim >= 256 and for 1-bit indexes, and only
 -- ever RAISES the count -- an explicit search_k/oversample override
--- past the floor always wins. So SIFT-128 is untouched (no latency
+-- past the floor always wins. Since 2.14.0 the floor is
+-- clamp(ceil(search_k * oversample) * rerank_multiplier, 64..=1024):
+-- 512 at the defaults. So SIFT-128 is untouched (no latency
 -- cost); GIST-960 / OpenAI-1536 / the 512-768d families get the
 -- wider window automatically. `on` applies the floor regardless of
 -- dim; `off` honours search_k/oversample exactly (pre-fix behaviour).
@@ -683,14 +721,14 @@ SET turbovec.graph_ef = 0;   -- 0=auto(512) | N=pin the beam
 -- graph indexes are built (existing ones are untouched). Bit-identical
 -- for a fixed (corpus, seed, P) and across build-pool sizes.
 --
---   auto (default) -- derive P from corpus size + build-pool budget
+--   -1 (default)   -- derive P from corpus size + build-pool budget
 --                     (single-pass below a size threshold where the
 --                     serial build is already fast enough).
 --   0 or 1         -- force the single-pass reference build.
 --   N (>= 2)       -- force N shards (capped by corpus size).
 -- Composes with turbovec.build_parallelism (the pool size the shards
 -- and the refinement pass fan across).
-SET turbovec.graph_build_partitions = 0;  -- 0=auto | 1=single-pass | N=shards
+SET turbovec.graph_build_partitions = -1;  -- -1=auto | 0 or 1=single-pass | N=shards
 ```
 
 ### `turbovec.allowlist`
@@ -1078,8 +1116,9 @@ surfaced the real (scan-fatal) error in 2 s.
 
 `pg_turbovec` indexes are crash-safe and replicate cleanly:
 
-- All page mutations go through `GenericXLog` → standard PG WAL.
-- `ambuild` + `aminsert` + `ambulkdelete` are all WAL-logged.
+- `ambuild`, `aminsert` and `ambulkdelete` are all WAL-logged with
+  core record types.  [`DEPLOYING_ON_MANAGED_POSTGRES.md`](DEPLOYING_ON_MANAGED_POSTGRES.md)
+  has the details, and what differs for a scan on a standby.
 - **All index data is read through PostgreSQL's buffer manager**
   (`ReadBufferExtended`) — no direct relfile `mmap`/`pread`. This is
   the correct posture for hot standbys, managed/sandboxed Postgres,
@@ -1233,7 +1272,7 @@ SELECT
 FROM pg_class c
 WHERE c.relname = 'docs_emb_idx';
 -- Then read the meta page (block 0) byte 8..12 for the version
--- (currently 7 as of v1.27.0; see docs/UPGRADING.md).
+-- (8 since v2.0.0; see docs/UPGRADING.md).
 ```
 
 ### Index integrity check (`turbovec.turbovec_check`)

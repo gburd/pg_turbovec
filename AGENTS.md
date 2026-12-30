@@ -360,13 +360,11 @@ export BINDGEN_EXTRA_CLANG_ARGS="-isystem /nix/store/x8lqlydsxbrwvf6p7v18gws8kn1
 export RUSTFLAGS="-L /nix/store/qbq20d6v6qf87cnlv5k55i0hnpzy00hq-openblas-0.3.30/lib -C link-arg=-fuse-ld=bfd"
 ```
 
-**Toolchain:** turbovec >= 0.9.0 uses `avx512f`/`avx512bw`
-`target_feature`s that require **Rust >= 1.89**. The default `stable`
-toolchain (1.95) works. The old 1.85 pin cannot compile turbovec
-v0.9.0+. The `-C link-arg=-fuse-ld=bfd` flag is needed because the
-rustup `stable` toolchain's bundled `gcc-ld/ld.lld` wrapper
-references a GC'd rustup store path on this box; bfd is the system
-fallback.
+**Toolchain:** the Rust and cargo-pgrx versions are in `CONTRIBUTING.md`;
+drift-check § 6 holds them to `Cargo.toml`. The `-C link-arg=-fuse-ld=bfd`
+flag is needed because the rustup `stable` toolchain's bundled
+`gcc-ld/ld.lld` wrapper references a GC'd rustup store path on this box; bfd
+is the system fallback.
 
 **LLVM 21 (nix-profile / nixpkgs `rustc` 1.97–1.98.1) builds turbovec since
 v2.12.1** via fork carry #5: `turbovec/build.rs` detects LLVM < 22 and the
@@ -519,6 +517,9 @@ Every tagged release must:
 5. Be tagged AND pushed to BOTH `origin` (Codeberg) and `github`
    (mirror). Use `git push origin vX.Y.Z` and `git push github vX.Y.Z`.
 6. Have its CHANGELOG date match the tag's commit date.
+7. Have a green `.github/workflows/test.yml` run on the tagged commit itself (a
+   pull-request run does not count): both release workflows wait for it and
+   publish nothing without it (`ci/require-green.sh`).
 
 Bench-results-only releases (no source code change) are still patch
 bumps. They go in CHANGELOG with a "Bench-results-only release. Wire

@@ -157,20 +157,14 @@ Operators on `vector`:
 
 ## 8. Configuration GUCs
 
-| GUC                              | Type | Default | Effect |
-|----------------------------------|------|---------|--------|
-| `turbovec.bit_width_default`     | int  | 4       | default `bit_width` for indexes built without an explicit reloption |
-| `turbovec.cache_size_mb`         | int  | 256     | per-backend cache cap for materialised indexes |
-| `turbovec.warn_on_rebuild`       | bool | true    | NOTICE on rematerialisation |
-| `turbovec.normalize_on_insert`   | bool | true    | unit-normalise on ingestion / query |
+[`PRODUCTION.md`](PRODUCTION.md#configuration-gucs) lists all 24 `turbovec.*`
+GUCs with their defaults and ranges.  All of them are settable per session.  The
+shared library registers them, so preload `pg_turbovec`
+(`shared_preload_libraries`), or a `SET` before the first query is ignored.
 
-These are the GUCs most relevant to the SQL `knn()`/type surface; all are
-`USERSET` (settable per-session). `pg_turbovec` registers **19** GUCs in
-total — the index-scan tuning knobs (`probes`, `search_k`, `oversample`,
-`iterative_scan`, `out_of_core`, `hi_dim_rerank`, `build_parallelism`, …) are
-listed in the README Configuration table and in `src/guc.rs`. Note they are
-registered by the shared library, so `pg_turbovec` must be in
-`shared_preload_libraries` for any `turbovec.*` GUC to exist.
+The ones that concern `knn()` and the types are `turbovec.bit_width_default`,
+`turbovec.cache_size_mb` and `turbovec.normalize_on_insert`.
+`turbovec.warn_on_rebuild` is deprecated and has no effect.
 
 ## 9. Coexisting with pgvector
 

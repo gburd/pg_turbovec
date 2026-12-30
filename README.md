@@ -539,10 +539,11 @@ cargo pgrx init                # bootstraps a private PostgreSQL cluster
 # Build & install into the dev cluster.
 git clone https://codeberg.org/gregburd/pg_turbovec
 cd pg_turbovec
-cargo pgrx install --release   # default features include the index AM
+cargo pgrx install --release   # for the default major, 16
 
-# Or build a stripped-down variant without the index AM:
-cargo pgrx install --release --no-default-features --features pg16
+# For another major, or a PostgreSQL that pgrx did not build:
+cargo pgrx install --release --pg-config "$(command -v pg_config)" \
+    --no-default-features --features pg17
 ```
 
 ### Nix flake
@@ -952,35 +953,12 @@ nibble-LUT kernels (NEON, AVX2, AVX-512BW).
 
 ## Configuration
 
-`pg_turbovec` exposes 24 GUCs under the `turbovec.*` namespace (all
-USERSET — settable per session). The full reference with tuning
-guidance is in [docs/PRODUCTION.md](docs/PRODUCTION.md); the most
-commonly-tuned ones:
-
-| GUC                              | Type | Default | Range          |
-|----------------------------------|------|---------|----------------|
-| `turbovec.bit_width_default`     | int  | `4`     | `2..=4`        |
-| `turbovec.probes`                | int  | `16`    | `1..=65536`    |
-| `turbovec.search_k`              | int  | `32`    | `1..=100000`   |
-| `turbovec.oversample`            | float| `1.0`   | `1.0..=100.0`  |
-| `turbovec.hi_dim_rerank`         | enum | `auto`  | off, auto, on  |
-| `turbovec.iterative_scan`        | enum | `off`   | off, relaxed_order |
-| `turbovec.max_probes`            | int  | `64`    | `1..=65536`    |
-| `turbovec.max_scan_tuples`       | int  | (see docs) |             |
-| `turbovec.filter_max_matches`    | int  | `1000000` | `1..`        |
-| `turbovec.filter_exact_max`      | int  | `1024`  | `0..=10000000` |
-| `turbovec.out_of_core`           | enum | `auto`  | off, auto, on  |
-| `turbovec.coarse_graph`          | enum | `auto`  | off, auto, on  |
-| `turbovec.graph_ef`              | int  | `0`     | 0 auto (=512) / `1..=1000000` |
-| `turbovec.graph_build_partitions`| int  | `-1`    | -1 auto / 0-1 single-pass / N |
-| `turbovec.build_parallelism`     | int  | `0`     | `0..=128`      |
-| `turbovec.ivf_use_emeans`        | bool | `true`  | -              |
-| `turbovec.ivf_emeans_epochs`     | int  | `4`     | `1..=64`       |
-| `turbovec.scan_parallelism`      | int  | `0`     | `0..=128`      |
-| `turbovec.cache_size_mb`         | int  | `256`   | `0..=65536`    |
-| `turbovec.normalize_on_insert`   | bool | `true`  | -              |
-| `turbovec.warn_on_rebuild`       | bool | `true`  | -              |
-| `turbovec.allowlist`             | str  | `""`    | CSV of heap-TID bigints |
+`pg_turbovec` has 24 GUCs under `turbovec.*`, all settable per session.
+[`docs/PRODUCTION.md`](docs/PRODUCTION.md#configuration-gucs) lists every one
+with its default and range, and has the tuning guidance.  Start with
+`turbovec.probes` (IVF recall against latency), `turbovec.search_k` (candidates
+per query) and `turbovec.scan_parallelism` (threads per query).
+`turbovec.warn_on_rebuild` is deprecated and has no effect.
 
 ```sql
 -- Compress harder during this session:
@@ -1088,7 +1066,7 @@ The `real[]` (or `text`) bridge is the supported interop path.
 - [`RELEASING.md`](RELEASING.md) - release process, version-bump
   checklist, Codeberg release flow.
 - [`CHANGELOG.md`](CHANGELOG.md) - phase-by-phase release notes.
-- [`tests/`](tests/) - psql regression scripts you can run yourself
+- [`tests/`](tests/) - psql demo scripts you can run yourself
   (`cargo pgrx run pg16`, then `\i tests/03_full_demo.sql`).
 
 ## FAQ
@@ -1218,7 +1196,7 @@ cargo bench --bench distance --no-default-features --features pg16
 cargo bench --bench recall   --no-default-features --features pg16
 
 # Lints + format:
-cargo clippy --features pg16 --tests -- -D warnings
+# (clippy: the command in .github/workflows/test.yml)
 cargo fmt --all -- --check
 ```
 

@@ -1,11 +1,15 @@
 # Building pg_turbovec from source on NixOS / nix-using systems
 
-This is what worked on the dev machine; adapt to your environment as
-necessary.
+`nix develop` gives a shell with the whole toolchain, and
+`nix build .#pg_turbovec_16` builds the package (see the README).  This page is
+for running `cargo pgrx test` against a PostgreSQL from the Nix store, which
+needs a writable copy of it.  On any other system,
+[`CONTRIBUTING.md`](../CONTRIBUTING.md) is all you need.
 
 ## 1. Prerequisites
 
-- A Rust toolchain >= 1.85.
+- Rust and cargo-pgrx at the versions in
+  [`CONTRIBUTING.md`](../CONTRIBUTING.md).
 - Nix-installed PostgreSQL 16 (we'll copy it to a writable
   location).
 - libclang (for `pgrx-pg-sys` bindgen).
@@ -20,7 +24,7 @@ SSLDIR=$(find /nix/store -maxdepth 3 -name 'openssl-3*-dev' -type d | head -1)
 SSLDIR=${SSLDIR%-dev}
 SSLDEV=${SSLDIR}-dev
 OPENSSL_LIB_DIR=$SSLDIR/lib OPENSSL_INCLUDE_DIR=$SSLDEV/include OPENSSL_NO_VENDOR=1 \
-    cargo install cargo-pgrx --version 0.17.0
+    cargo install --locked cargo-pgrx --version 0.19.4
 ```
 
 ## 3. Set up a writable PG16 install
@@ -79,38 +83,14 @@ CLANG_INC=$LIBCLANG_PATH/clang/$(ls $LIBCLANG_PATH/clang | head -1)/include
 export BINDGEN_EXTRA_CLANG_ARGS="-isystem $GLIBC_INC -isystem $CLANG_INC"
 export RUSTFLAGS="-L $(find /nix/store -maxdepth 3 -name 'openblas-0.3.30' -type d | head -1)/lib"
 
-# Default-feature build (type, ops, knn(), aggregates, casts).
 cargo build --no-default-features --features pg16
 cargo pgrx test pg16
-
-# Stripped-down build (no index AM, no .so footprint for the AM):
-cargo build --no-default-features --features pg16
 ```
 
-(As of v1.3.0 / Phase Q the `experimental_index_am` and
-`relfile_storage` Cargo features have been retired. The index
-AM and the relfile-resident storage path are default-on; there
-is no opt-in flag.)
-
-## 6. Verified outcomes
-
-```
-default features (pg16 + index AM):    109 passed; 0 failed
-```
-
-## 7. Why so much manual setup?
+## 6. Why so much manual setup?
 
 Because `cargo pgrx init download` requires ICU + a writable
 extension dir + ~10 minutes to compile Postgres from source, and
 the local machine already has a working PG16 install. The wrapper
 around `pg_config` is the cleanest way to redirect the read-only
 Nix store paths to a writable copy without rebuilding anything.
-
-For a non-Nix system (Ubuntu, Fedora, macOS Homebrew) none of this
-gymnastics is needed:
-
-```bash
-cargo install cargo-pgrx --version 0.17.0
-cargo pgrx init                      # uses system pg_config
-cargo pgrx test pg16
-```

@@ -1222,10 +1222,7 @@ workload with zero eviction-induced spikes.
   [`benches/results/recall_warm_meh_10m_v1_5_1_2026_05_26.json`](../benches/results/recall_warm_meh_10m_v1_5_1_2026_05_26.json)
 - Raw 50-query timings CSV:
   [`benches/results/recall_warm_meh_10m_v1_5_1_2026_05_26.csv`](../benches/results/recall_warm_meh_10m_v1_5_1_2026_05_26.csv)
-- Build / sweep psql logs (with heartbeats):
-  [`benches/results/build_tv_meh_10m_v1_5_1_2026_05_26.log`](../benches/results/build_tv_meh_10m_v1_5_1_2026_05_26.log),
-  [`benches/results/build_hnsw_meh_10m_v1_5_1_2026_05_26.log`](../benches/results/build_hnsw_meh_10m_v1_5_1_2026_05_26.log),
-  [`benches/results/sweep_meh_10m_v1_5_1_2026_05_26.log`](../benches/results/sweep_meh_10m_v1_5_1_2026_05_26.log).
+- The build and sweep psql logs of this run were not committed.
 
 ### Post-Phase-W follow-up (v1.6.0, 2026-05-27)
 

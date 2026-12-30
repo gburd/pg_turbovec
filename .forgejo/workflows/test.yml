@@ -11,8 +11,8 @@ on:
 # https://codeberg.org/actions/meta § "Available runners"), which
 # can't fit our `cargo pgrx test pg<N>` matrix — those jobs need
 # 7-15 min each and rebuild PG from source on cold cache. So this
-# workflow runs ONLY drift-check (which finishes in 3 seconds) on
-# Codeberg's smallest hosted runner. The full 6-PG-version test
+# workflow runs ONLY drift-check and shellcheck (a few seconds) on
+# Codeberg's smallest hosted runner. The full test
 # matrix lives at .github/workflows/test.yml and runs on the
 # GitHub mirror gburd/pg_turbovec.
 #
@@ -28,7 +28,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0   # need tag history for the version-vs-tag check
-      - name: install bash + grep
-        run: apt-get update -qq && apt-get install -y --no-install-recommends bash grep gawk
+      - name: install the tools the checks need
+        run: apt-get update -qq && apt-get install -y --no-install-recommends bash grep gawk shellcheck
       - name: drift-check
         run: bash scripts/drift-check.sh
+      - name: shellcheck
+        run: shellcheck -x -P tests/e2e tests/e2e/*.sh scripts/*.sh ci/*.sh .githooks/*

@@ -40,7 +40,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential git curl ca-certificates pkg-config zip \
+            build-essential git curl ca-certificates jq pkg-config zip \
             clang libclang-dev llvm-dev \
             libssl-dev libreadline-dev zlib1g-dev flex bison \
             libopenblas-dev postgresql-server-dev-16 postgresql-16 sudo
@@ -49,25 +49,26 @@ jobs:
         with:
           fetch-depth: 0   # tag + history
 
+      # The full `cargo pgrx test` matrix runs on the GitHub mirror.
+      - name: Gate the release (drift-check + a green GitHub test run)
+        run: |
+          bash scripts/drift-check.sh
+          bash ci/require-green.sh
+
       - name: Install Rust + cargo-pgrx
         run: |
           curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           . "$HOME/.cargo/env"
           # cargo-pgrx must match the pgrx version in Cargo.toml.
           PGRX_VER="$(grep -m1 '^pgrx = ' Cargo.toml | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')"
-          cargo install --locked cargo-pgrx --version "${PGRX_VER:-0.19.4}"
+          cargo install --locked cargo-pgrx --version "$PGRX_VER"
           cargo pgrx init --pg16 "$(which pg_config)"
 
-      - name: Gate the release (compile + drift-check)
+      - name: Gate the release (compile)
         run: |
           . "$HOME/.cargo/env"
           export RUSTFLAGS="-L /usr/lib/x86_64-linux-gnu"
-          # The full `cargo pgrx test` matrix runs on the GitHub mirror; the
-          # release gate here is the compile-matrix + drift-check (fast, and
-          # what the versioning policy mechanically enforces). A tag should
-          # only be cut after the GitHub test matrix is green.
           cargo build --release --no-default-features --features pg16
-          bash scripts/drift-check.sh
 
       - name: Build source distribution (PGXN zip)
         id: dist

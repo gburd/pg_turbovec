@@ -4,10 +4,12 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # A release tagged off another branch needs a run too: ci/require-green.sh
+  # refuses to publish a commit this workflow has not passed on.
+  workflow_dispatch:
 
-# Mirrors .forgejo/workflows/test.yml so the same CI lights up if
-# this repo is ever mirrored to a GitHub host. Forgejo is the
-# canonical CI; the GitHub copy is best-effort.
+# The full CI.  .forgejo/workflows/test.yml runs only the quick checks,
+# because Codeberg's hosted runners stop a job after 10 minutes.
 
 jobs:
   drift-check:
@@ -17,6 +19,16 @@ jobs:
         with:
           fetch-depth: 0
       - run: bash scripts/drift-check.sh
+      - run: shellcheck -x -P tests/e2e tests/e2e/*.sh scripts/*.sh ci/*.sh .githooks/*
+
+  # Advisories, licenses and sources of every crate in Cargo.lock (deny.toml).
+  # A new advisory can turn this red with no change here; the fix is usually
+  # `cargo update -p <crate>`.
+  cargo-deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
 
   fmt-check:
     runs-on: ubuntu-latest
@@ -30,7 +42,11 @@ jobs:
       - run: cargo fmt --all -- --check
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      # gemm-common's fp16 inline asm does not assemble at opt-level 0 without
+      # this (sarah-quinones/gemm#31); the test build is a debug build.
+      RUSTFLAGS: ${{ matrix.os == 'ubuntu-24.04-arm' && '-C target-feature=+fp16' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -51,9 +67,17 @@ jobs:
         # pg16 only (the divergence is kernel-specific, not pg-specific)
         # to keep CI cost bounded. See docs/CI.md and docs/TESTING.md.
         layout: [native]
+        # `os` is a base axis, not only an include key: an include that
+        # matches an existing (pg, layout) pair is merged into that job.
+        os: [ubuntu-latest]
         include:
           - pg: 16
             layout: classic
+            os: ubuntu-latest
+          # NEON and dotprod kernels, and the bit-plane layout.
+          - pg: 16
+            layout: native
+            os: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
         with:
@@ -66,9 +90,19 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
+          components: clippy
           # Don't deny warnings; the gburd/turbovec fork carries
           # pre-existing upstream warnings we don't own.
           rustflags: ""
+
+      # turbovec picks its kernel by these at run time, so a log without them
+      # does not say which kernel a leg tested.
+      - name: CPU features turbovec dispatches on
+        run: |
+          lscpu | grep 'Model name' || true
+          grep -m1 -E '^(flags|Features)' /proc/cpuinfo | tr ' ' '\n' |
+              grep -xE 'ssse3|avx|avx2|fma|avx512(f|bw|_?vbmi|_?vnni|_vpopcntdq)|gfni|asimd|asimddp|asimdhp|i8mm' |
+              paste -sd ' '
 
       - name: install build deps
         run: |
@@ -86,7 +120,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.pgrx
-          key: pgrx-pg${{ matrix.pg }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          key: pgrx-${{ runner.arch }}-pg${{ matrix.pg }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
 
       - uses: actions/cache@v4
         with:
@@ -94,11 +128,23 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-pg${{ matrix.pg }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-${{ runner.arch }}-pg${{ matrix.pg }}-${{ hashFiles('Cargo.lock') }}
 
       - run: cargo pgrx init --pg${{ matrix.pg }} download
 
-      # NOTE: GitHub `ubuntu-latest` runners are AVX2-capable, and
+      # Bug-finding lints and rustc's own warnings.  Style and pedantic lints
+      # are off: about 370 findings predate this step.  The lints allowed by
+      # name have findings outside the test modules; drop each once it is clean.
+      - name: clippy
+        if: matrix.pg == 16 && matrix.layout == 'native' && runner.arch == 'X64'
+        run: |
+          cargo clippy --all-targets --no-default-features --features pg16 -- \
+              -A clippy::all -A clippy::pedantic \
+              -D warnings -D clippy::correctness -D clippy::suspicious \
+              -A clippy::empty_line_after_outer_attr \
+              -A dead_code -A deprecated -A private_interfaces
+
+      # NOTE: GitHub `ubuntu-latest` runners are AVX2-capable x86, and
       # turbovec selects its SIMD kernel with a *runtime*
       # `is_x86_feature_detected!` check. So this job always exercises
       # the AVX2 path, never the pre-AVX2 scalar fallback. The

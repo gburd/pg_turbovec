@@ -55,3 +55,7 @@ core.*
 *.hdf5
 benches/results/aurora_qual_*/
 .agent/
+# pgbench -l logs (<prefix>.<pid>[.<thread>]): one line per transaction, tens
+# of MiB per run.  Commit the aggregate, not these.
+benches/results/**/*_c[0-9]*.[0-9]*
+benches/results/**/pgb_log_*.[0-9]*

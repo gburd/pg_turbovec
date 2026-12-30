@@ -256,3 +256,6 @@ PREVIOUSSTATE	16	running
 --- verify (instances must all be terminated; volumes/SG/key empty):
 i-06a1442cbdad13f33	terminated
 ```
+
+The per-client pgbench logs that `scripts/pgb_summ.py` reads are not in the tree: check out
+commit fee6c87 for them.  `raw/q/pgb_table.md` holds the result.

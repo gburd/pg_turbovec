@@ -418,3 +418,6 @@ v2.13.0's fast scan + parallel hosts cut wall time to ~9 h/host instead of ~64 h
 > 9. **Adoption:** prism indexes an existing pgvector `vector` column in place; pg_turbovec needs a
 >    `turbovec.vector` column copy (+109 s / +14 GB heap at 1M) or an expression index over the cast
 >    (+39% query latency). Any "N× faster" claim must name recall, dataset, scale, host and client count.
+
+The per-client pgbench logs that `x86/p5/p5_agg.py` reads are not in the tree: check out commit
+fee6c87 for them. `{x86,arm}/p5/p5_agg.{md,json}` hold the result.

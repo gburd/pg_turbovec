@@ -27,3 +27,15 @@ found() {
 expect() { # expect <what> <got> <want>
     if [ "$2" != "$3" ]; then echo "$1: got [$2], want [$3]"; exit 1; fi
 }
+# cvec <cluster> <id>: a 32-d vector near a pseudo-random centre.  Centres are
+# far apart, so rows of different clusters never compete: at any search_k and
+# bit width, a row that is not its own top-1 is lost, misplaced or garbled.
+cvec() {
+    echo "('[' || array_to_string(array(SELECT (hashint4($1 * 1000 + s) + 0.3 * hashint4($2 * 100 + s)) / 2147483648.0 FROM generate_series(1, 32) s), ',') || ']')::turbovec.vector"
+}
+live() { # live <index>: entries not tombstoned (an IVF index keeps vacuumed slots)
+    q -c "SELECT round(n_vectors * (1 - tombstone_density)) FROM turbovec.turbovec_check('$1'::regclass)"
+}
+clean() { # clean <index>: t when turbovec_check finds nothing wrong
+    q -c "SELECT count_matches AND NOT is_corrupt AND duplicate_id IS NULL FROM turbovec.turbovec_check('$1'::regclass)"
+}

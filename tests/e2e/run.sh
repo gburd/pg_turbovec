@@ -43,7 +43,8 @@ trap 'stop fast 2>/dev/null || true' EXIT
 psql -X -q -v ON_ERROR_STOP=1 -c "CREATE EXTENSION pg_turbovec"
 
 fails=0
-for t in "$HERE"/[0-9][0-9]_*.sh; do
+cases=("$HERE"/[0-9][0-9]_*.sh)
+for t in "${cases[@]}"; do
     name=$(basename "$t" .sh)
     if out=$(bash "$t" 2>&1); then
         echo "ok   $name"
@@ -60,5 +61,5 @@ if grep -E "PANIC|was terminated by signal|TRAP:" "$E2E_DIR/server.log"; then
     echo "FAIL server log: a backend crashed"
     fails=$((fails + 1))
 fi
-echo "$(ls "$HERE"/[0-9][0-9]_*.sh | wc -l) cases, $fails failed (cluster: $E2E_DIR)"
+echo "${#cases[@]} cases, $fails failed (cluster: $E2E_DIR)"
 [ "$fails" -eq 0 ]

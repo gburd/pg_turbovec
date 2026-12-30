@@ -13,7 +13,7 @@
 #   2 = setup error (couldn't read a required file)
 
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 2
 
 drift=0
 say() { printf '%s\n' "$*"; }
@@ -86,62 +86,68 @@ for ci in .forgejo/workflows/test.yml .github/workflows/test.yml; do
 done
 
 # ----------------------------------------------------------------------
-# 3. Test count: documented numbers must match the annotation count
-#    (ANN is an upper bound; the live runner number is authoritative).
+# 3. Documented test counts must agree with each other.
 # ----------------------------------------------------------------------
 
-ann=$(grep -rE '#\[(test|pg_test|pgrx::pg_test)\]' src/ 2>/dev/null | wc -l)
-docs_counts=$(grep -ohE '\b9[0-9]/[0-9]+|\b10[0-9]/[0-9]+|\b1[1-9][0-9]/[0-9]+' \
-                  README.md CHANGELOG.md docs/PG_VERSION_SUPPORT.md \
-                  docs/PARITY_GAPS.md 2>/dev/null \
-              | sort -u | tr '\n' ' ')
-
-# Heuristic: if the annotation count is wildly off from any documented
-# claim (>5 discrepancy on the larger number), flag it.
-say "INFO: $ann test annotations in src/; docs cite: $docs_counts"
-
-# ----------------------------------------------------------------------
-# 4. Bench result files referenced in docs must exist on disk.
-# ----------------------------------------------------------------------
-
-referenced=$(grep -rohE 'benches/results/[a-zA-Z0-9_.-]+\.json' \
-                docs/ README.md CHANGELOG.md 2>/dev/null \
-            | sort -u)
-for ref in $referenced; do
-    [ -f "$ref" ] || fail "doc references $ref but it doesn't exist"
-done
-
-# ----------------------------------------------------------------------
-# 5. Markdown link sanity inside the docs/ tree.
-# ----------------------------------------------------------------------
-
-# Strip http*, anchors, and absolute paths; the rest must resolve to
-# real files.
-broken=$(grep -rohE '\[[^]]+\]\(([^)]+\.md|[^)]+\.json)(#[^)]+)?\)' \
-            docs/ README.md CHANGELOG.md 2>/dev/null \
-        | grep -oE '\([^)]+\)' | tr -d '()' \
-        | sed 's/#.*$//' \
-        | grep -vE '^https?://|^/' \
-        | sort -u \
-        | while read link; do
-            for prefix in '' 'docs/' '../'; do
-                [ -f "${prefix}${link}" ] && continue 2
-            done
-            echo "$link"
-        done)
-for b in $broken; do
-    fail "broken markdown link target: $b"
-done
-
-# ----------------------------------------------------------------------
-# 6. Vendored deps must have PATCH_NOTES.md.
-# ----------------------------------------------------------------------
-
-if [ -d vendor ]; then
-    for d in vendor/*/; do
-        [ -f "$d/PATCH_NOTES.md" ] || fail "$d missing PATCH_NOTES.md"
-    done
+# "<passed> / <ignored>" per major in docs/PG_VERSION_SUPPORT.md.  One test
+# exists only on PostgreSQL 18 and later (disabled plan nodes), so there are
+# two groups; AGENTS.md states the lower count.
+counts() { grep -E "$1" docs/PG_VERSION_SUPPORT.md | grep -oE '[0-9]+ passed / [0-9]+ ignored' | sort -u; }
+lo=$(counts '^\| 1[3-7]\.')
+hi=$(counts '^\| (1[89]|[2-9][0-9])\.')
+agents=$(grep -oE 'current count: [0-9]+ passed' AGENTS.md | grep -oE '[0-9]+ passed')
+if [ "$(printf '%s\n' "$lo" | wc -l)" != 1 ] || [ "$(printf '%s\n' "$hi" | wc -l)" != 1 ]; then
+    fail "docs/PG_VERSION_SUPPORT.md test counts differ within a group: PG 13-17 [$(echo "$lo" | paste -sd ';')], PG 18+ [$(echo "$hi" | paste -sd ';')]"
+elif ! grep -qE "^The test count \(\*\*$lo\*\*" docs/PG_VERSION_SUPPORT.md; then
+    fail "docs/PG_VERSION_SUPPORT.md: the prose above the table does not say \"$lo\""
+elif [ "$agents" != "${lo% / *}" ]; then
+    fail "AGENTS.md says \"$agents\", docs/PG_VERSION_SUPPORT.md \"$lo\""
 fi
+
+# ----------------------------------------------------------------------
+# 4. Bench results that docs refer to must exist on disk.
+# ----------------------------------------------------------------------
+
+# A path with a wildcard or placeholder names a family of files: skip it.
+while IFS=: read -r doc ref; do
+    ref=${ref%.}
+    case "$ref" in *[*{}\<\>]* | *_) continue ;; esac
+    [ -e "$ref" ] || fail "$doc refers to $ref, which does not exist"
+done < <(grep -roE 'benches/results/[][a-zA-Z0-9_./*{},<>-]+' docs README.md CHANGELOG.md | sort -u)
+
+# ----------------------------------------------------------------------
+# 5. Relative markdown links must resolve from the file that has them.
+# ----------------------------------------------------------------------
+
+while IFS=: read -r doc link; do
+    link=${link#](}; link=${link%)}; link=${link%%#*}
+    case "$link" in '' | http://* | https://* | mailto:*) continue ;; esac
+    [ -e "$(dirname "$doc")/$link" ] || fail "$doc: broken link target: $link"
+done < <(grep -roE '\]\([^) ]+\)' docs README.md CHANGELOG.md CONTRIBUTING.md RELEASING.md AGENTS.md | sort -u)
+
+# ----------------------------------------------------------------------
+# 6. Toolchain versions must match Cargo.toml wherever they are stated.
+#     cargo-pgrx refuses to build a crate that pins another pgrx version,
+#     so a stale number breaks the first command a contributor runs.
+# ----------------------------------------------------------------------
+
+pgrx_ver=$(sed -n 's/^pgrx = "=\([0-9.]*\)".*/\1/p' Cargo.toml)
+rust_ver=$(sed -n 's/^rust-version = "\([0-9]*\.[0-9]*\).*/\1/p' Cargo.toml)
+grep -q "^pgrx-tests = \"=$pgrx_ver\"" Cargo.toml || fail "Cargo.toml: pgrx-tests is not pinned to =$pgrx_ver like pgrx"
+stated() { # stated <file> <regex ending in the version>: every version it gives
+    tr '\n' ' ' < "$1" | grep -oiE "$2" | grep -oE '[0-9]+(\.[0-9]+)+$' | sort -u
+}
+for f in CONTRIBUTING.md README.md docs/BUILDING.md docs/CI.md docs/PRODUCTION.md docs/ARCHITECTURE.md \
+         flake.nix .github/workflows/*.yml .forgejo/workflows/*.yml; do
+    for v in $(stated "$f" '\bpgrx\b[^0-9]{0,40}[0-9]+\.[0-9]+\.[0-9]+'); do
+        [ "$v" = "$pgrx_ver" ] || fail "$f states pgrx $v; Cargo.toml pins $pgrx_ver"
+    done
+    for v in $(stated "$f" '\b(rust|toolchain)\b[^0-9]{0,30}1\.[0-9]+'); do
+        [ "$v" = "$rust_ver" ] || fail "$f states Rust $v; Cargo.toml requires $rust_ver"
+    done
+done
+[ -n "$(stated CONTRIBUTING.md '\bpgrx\b[^0-9]{0,40}[0-9]+\.[0-9]+\.[0-9]+')" ] || fail "CONTRIBUTING.md states no cargo-pgrx version"
+[ -n "$(stated CONTRIBUTING.md '\brust\b[^0-9]{0,30}1\.[0-9]+')" ] || fail "CONTRIBUTING.md states no Rust version"
 
 # ----------------------------------------------------------------------
 # 7. Wire-format VERSION constant: must not change in patch releases.
@@ -222,7 +228,7 @@ fi
 # ----------------------------------------------------------------------
 #
 # Every release that ships a tagged version must have a matching
-# migrations/0NN_pg_turbovec_vX.Y.Z.sql file (even if empty), so
+# migrations/NNN_pg_turbovec_vX.Y.Z.sql file (even if empty), so
 # `ALTER EXTENSION pg_turbovec UPDATE TO 'X.Y.Z';` resolves cleanly.
 # This check cross-references the migration filenames against the
 # 'From' column of the migration matrix in docs/UPGRADING.md.
@@ -238,14 +244,14 @@ if [ -f docs/UPGRADING.md ] && [ -d migrations ]; then
     # migration file. Catches "bumped Cargo.toml + control + tag
     # but forgot the migration file" — the historical bug.
     if ! ls "migrations/"*"_pg_turbovec_v${cargo_ver}.sql" >/dev/null 2>&1; then
-        fail "Cargo.toml is at v${cargo_ver} but migrations/ has no matching file. Add migrations/0NN_pg_turbovec_v${cargo_ver}.sql (may be empty / comments-only)."
+        fail "Cargo.toml is at v${cargo_ver} but migrations/ has no matching file. Add migrations/NNN_pg_turbovec_v${cargo_ver}.sql (may be empty / comments-only)."
     fi
 
     # Migration filenames must be monotonically increasing on the
-    # 0NN prefix (catches a release engineer who reuses or
+    # NNN prefix (catches a release engineer who reuses or
     # backdates a sigil).
     prev=0
-    for f in $(ls migrations/0*.sql 2>/dev/null | sort); do
+    for f in migrations/[0-9]*.sql; do
         n=$(basename "$f" | sed -E 's/^0*([0-9]+)_.*/\1/')
         if [ "$n" -le "$prev" ]; then
             fail "migrations/ ordering not monotonic at $f (sigil $n <= prev $prev)."
@@ -280,7 +286,7 @@ if [ -f src/guc.rs ]; then
     # Any doc prose of the form "<word-number> GUCs" or "<N> GUCs" must
     # state the right count. We check the common spelled-out mistakes
     # ("five GUCs") and any "<digits> GUCs" that disagrees.
-    for f in README.md docs/ARCHITECTURE.md docs/PRODUCTION.md; do
+    for f in README.md docs/ARCHITECTURE.md docs/PRODUCTION.md docs/USAGE.md; do
         [ -f "$f" ] || continue
         # spelled-out numbers that are almost certainly stale
         if grep -qiE '\b(three|four|five|six|seven|eight|nine|ten) GUCs\b' "$f"; then
@@ -294,6 +300,11 @@ if [ -f src/guc.rs ]; then
             fi
         done < <(grep -oiE '\b[0-9]+ GUCs\b' "$f" | grep -oE '^[0-9]+')
     done
+    # The one full table is in docs/PRODUCTION.md; it must list each GUC once.
+    # shellcheck disable=SC2016  # the backticks are markdown
+    undocumented=$(diff <(grep -oE 'c_str\(b"turbovec\.[a-z_]+' src/guc.rs | grep -oE 'turbovec\..*' | sort) \
+                        <(grep -oE '^\| `turbovec\.[a-z_]+`' docs/PRODUCTION.md | grep -oE 'turbovec\.[a-z_]+' | sort))
+    [ -z "$undocumented" ] || fail "src/guc.rs (<) and the GUC table in docs/PRODUCTION.md (>) differ: $(echo "$undocumented" | grep '^[<>]' | paste -sd ' ')"
     say "INFO: ${guc_count} GUCs registered in src/guc.rs"
 fi
 
@@ -346,8 +357,9 @@ fi
 cur_ver=$(grep -m1 '^version' Cargo.toml | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
 if [ -n "$cur_ver" ] && [ -d sql ]; then
     # find any upgrade script ending at the current version
-    edge=$(ls sql/pg_turbovec--*--"${cur_ver}".sql 2>/dev/null | head -1)
-    if [ -z "$edge" ]; then
+    edges=(sql/pg_turbovec--*--"${cur_ver}".sql)
+    edge=${edges[0]}
+    if [ ! -e "$edge" ]; then
         fail "no upgrade script sql/pg_turbovec--<prev>--${cur_ver}.sql (ALTER EXTENSION UPDATE would not apply this version's SQL deltas in place; generate one, even if empty). See the 2026-08-11 upgrade-path mandate in AGENTS.md."
     elif ! git ls-files --error-unmatch "$edge" >/dev/null 2>&1; then
         # The exact v1.28.4 bug: the upgrade script existed on disk but

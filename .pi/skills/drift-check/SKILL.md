@@ -59,8 +59,7 @@ grep -ohE "\b[0-9]+/[0-9]+\s*(passing|tests|test result|cases)" \
 ```
 
 The annotation count is an upper bound; the test runner prints the
-actual passed/failed count after `--features pg<N> experimental_index_am
-pg_test`. Documented numbers should match the runner output, not the
+actual passed/failed count. Documented numbers should match the runner output, not the
 annotation count.
 
 ### 3. PG version support
@@ -72,7 +71,7 @@ ls ~/.pgrx                                                  # what we test
 ```
 
 Cargo.toml's feature list must match `docs/PG_VERSION_SUPPORT.md`'s
-table. The `.forgejo/workflows/test.yml` matrix must also match.
+table, and the `.github/workflows/test.yml` matrix.
 
 ### 4. File layout vs ARCHITECTURE.md
 
@@ -94,7 +93,7 @@ grep -rE 'feature = "[^"]+"' README.md docs/USAGE.md docs/BUILDING.md
 ```
 
 Documented build incantations like `cargo build --features pg17` or
-`--no-default-features --features "pg17 experimental_index_am"` must
+`--no-default-features --features pg17` must
 work as written. Run a few to verify.
 
 ### 6. Benchmark numbers (the most fragile section)
@@ -137,17 +136,7 @@ CHANGELOG entry for the current/next version. Bench, docs, and
 chore commits can be summarised in one line; user-visible behaviour
 or fixes need their own bullet.
 
-### 9. Vendored dependencies
-
-```bash
-ls vendor/ 2>/dev/null
-cat vendor/*/PATCH_NOTES.md 2>/dev/null | head -10
-```
-
-Anything in `vendor/` should have a `PATCH_NOTES.md` describing
-exactly what was changed vs upstream and the upstreaming status.
-
-### 10. CI matrix
+### 9. CI matrix
 
 ```bash
 cat .forgejo/workflows/test.yml | grep -A 1 'matrix:'
@@ -155,8 +144,8 @@ cat .github/workflows/test.yml | grep -A 1 'matrix:' 2>/dev/null
 grep -E '^pg[0-9]+ = ' Cargo.toml
 ```
 
-Every PG version in `Cargo.toml`'s features must appear in **both**
-CI matrices.
+Every PG version in `Cargo.toml`'s features must appear in the GitHub
+matrix; the Codeberg workflow has none (see `docs/CI.md`).
 
 ## Output format
 

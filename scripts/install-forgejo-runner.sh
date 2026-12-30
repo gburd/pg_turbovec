@@ -30,7 +30,7 @@
 
 set -euo pipefail
 
-: "${FORGEJO_RUNNER_TOKEN:?Set FORGEJO_RUNNER_TOKEN to the token from Codeberg's UI}"
+: "${FORGEJO_RUNNER_TOKEN:?Set FORGEJO_RUNNER_TOKEN to the token from the Codeberg UI}"
 FORGEJO_RUNNER_VERSION="${FORGEJO_RUNNER_VERSION:-latest}"
 FORGEJO_RUNNER_DIR="${FORGEJO_RUNNER_DIR:-$HOME/.local/share/forgejo-runner}"
 FORGEJO_RUNNER_NAME="${FORGEJO_RUNNER_NAME:-$(hostname -s)-pg_turbovec}"

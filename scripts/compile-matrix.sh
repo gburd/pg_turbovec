@@ -26,7 +26,7 @@ if [ "${COMPILE_MATRIX_SKIP:-0}" = "1" ]; then
     exit 0
 fi
 
-cd "$(git rev-parse --show-toplevel)"
+cd "$(git rev-parse --show-toplevel)" || exit 1
 
 # The set of pgNN features Cargo.toml declares (single source of
 # truth; stays in lock-step with the CI matrix via drift-check § 2).

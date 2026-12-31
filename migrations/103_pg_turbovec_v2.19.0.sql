@@ -1,0 +1,10 @@
+-- pg_turbovec v2.19.0
+--
+-- MINOR: range conditions and arrays on the filter column narrow the vector
+-- search, timestamp filter columns, a faster search for many candidates.
+-- See CHANGELOG.md.
+--
+-- No wire-format change (v8).  New operators in the filter_*_ops families and
+-- two new operator classes; `ALTER EXTENSION pg_turbovec UPDATE` adds them
+-- (sql/pg_turbovec--2.18.0--2.19.0.sql).  The update needs the new
+-- library: restart a server that preloads pg_turbovec first.

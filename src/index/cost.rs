@@ -88,7 +88,8 @@ unsafe fn filter_key_selectivity(
     let sel = pg_sys::clauselist_selectivity(
         root,
         quals,
-        0,
+        // As in genericcostestimate(): a join clause counts as a restriction here.
+        (*(*(*path).indexinfo).rel).relid as i32,
         pg_sys::JoinType::JOIN_INNER,
         std::ptr::null_mut(),
     );

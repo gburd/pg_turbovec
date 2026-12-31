@@ -179,10 +179,48 @@ pub extern "C" fn pg_finfo_turbovec_index_handler_wrapper() -> &'static pg_sys::
     &V1
 }
 
+/// The handler that the catalog of 2.19.0 and later refers to.
+///
+/// A library older than the operators in the catalog would misread a range
+/// condition on the filter column as equality and lose rows.  Such a library
+/// lacks this symbol, so its sessions get an error instead.  Rename it again
+/// whenever new catalog entries need a new library.
+#[pg_guard]
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn turbovec_index_handler_v2_19(
+    fcinfo: pg_sys::FunctionCallInfo,
+) -> pg_sys::Datum {
+    turbovec_index_handler_wrapper(fcinfo)
+}
+
+#[unsafe(no_mangle)]
+#[doc(hidden)]
+pub extern "C" fn pg_finfo_turbovec_index_handler_v2_19() -> &'static pg_sys::Pg_finfo_record {
+    pg_finfo_turbovec_index_handler_wrapper()
+}
+
+/// Makes every session look the index handlers up again.  The upgrade script
+/// calls it after changing ours, since a session keeps the handler's answer
+/// with each index it has open.
+#[pg_guard]
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn turbovec_forget_index_handlers(
+    _fcinfo: pg_sys::FunctionCallInfo,
+) -> pg_sys::Datum {
+    unsafe { pg_sys::CacheInvalidateRelcacheAll() };
+    pg_sys::Datum::from(0)
+}
+
+#[unsafe(no_mangle)]
+#[doc(hidden)]
+pub extern "C" fn pg_finfo_turbovec_forget_index_handlers() -> &'static pg_sys::Pg_finfo_record {
+    pg_finfo_turbovec_index_handler_wrapper()
+}
+
 extension_sql!(
     r"
     CREATE FUNCTION turbovec_index_handler(internal) RETURNS index_am_handler
-        AS 'MODULE_PATHNAME', 'turbovec_index_handler_wrapper'
+        AS 'MODULE_PATHNAME', 'turbovec_index_handler_v2_19'
         LANGUAGE c;
     ",
     name = "turbovec_index_handler_decl",

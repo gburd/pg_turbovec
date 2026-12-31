@@ -2979,6 +2979,8 @@ pub(crate) unsafe fn gather_codes_ranges(
     }
     let total_slots: u64 = ranges.iter().map(|&(_, c)| c).sum();
     let mut out = Vec::<u8>::with_capacity(total_slots as usize * stride_us);
+    // Short ranges often share a page, so keep the last one.
+    let mut last: Option<(u32, pg_sys::Buffer)> = None;
     for &(start, count) in ranges {
         let end = start + count;
         let mut slot = start;
@@ -2988,14 +2990,26 @@ pub(crate) unsafe fn gather_codes_ranges(
             let blkno = first_blkno + page_idx as u32;
             let slots_left_on_page = rpp - slot % rpp;
             let take_slots = slots_left_on_page.min(end - slot) as usize;
-            let buf = read_block(rel, blkno, /*exclusive=*/ false);
+            let buf = match last {
+                Some((b, buf)) if b == blkno => buf,
+                _ => {
+                    if let Some((_, buf)) = last.take() {
+                        pg_sys::UnlockReleaseBuffer(buf);
+                    }
+                    let buf = read_block(rel, blkno, /*exclusive=*/ false);
+                    last = Some((blkno, buf));
+                    buf
+                }
+            };
             let src = page_data(buf).add(in_page * stride_us);
             let pos = out.len();
             out.set_len(pos + take_slots * stride_us);
             std::ptr::copy_nonoverlapping(src, out.as_mut_ptr().add(pos), take_slots * stride_us);
-            pg_sys::UnlockReleaseBuffer(buf);
             slot += take_slots as u64;
         }
+    }
+    if let Some((_, buf)) = last {
+        pg_sys::UnlockReleaseBuffer(buf);
     }
     out
 }

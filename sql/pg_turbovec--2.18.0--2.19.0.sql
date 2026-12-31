@@ -1,19 +1,18 @@
 -- pg_turbovec upgrade 2.18.0 -> 2.19.0
 -- Run automatically by `ALTER EXTENSION pg_turbovec UPDATE TO '2.19.0';`.
 
--- A session that loaded the 2.18 library would read the range conditions
--- added below as equality, and return too few rows, until it reconnects.
-DO $$
-BEGIN
-    IF EXISTS (SELECT FROM pg_catalog.pg_stat_activity
-                WHERE datname = pg_catalog.current_database()
-                  AND backend_type = 'client backend'
-                  AND pid <> pg_catalog.pg_backend_pid()) THEN
-        RAISE WARNING 'other sessions are connected to this database'
-            USING HINT = 'Sessions that used pg_turbovec before this update must reconnect.';
-    END IF;
-END
-$$;
+-- An older library would read the range conditions added below as equality and
+-- return too few rows.  It does not have this handler, so a server that has it
+-- preloaded refuses this update, and a session that has it loaded gets an
+-- error from its next query of a turbovec index.
+CREATE OR REPLACE FUNCTION turbovec_index_handler(internal) RETURNS index_am_handler
+    AS 'MODULE_PATHNAME', 'turbovec_index_handler_v2_19'
+    LANGUAGE c;
+CREATE FUNCTION forget_index_handlers() RETURNS void
+    AS 'MODULE_PATHNAME', 'turbovec_forget_index_handlers'
+    LANGUAGE c;
+SELECT forget_index_handlers();
+DROP FUNCTION forget_index_handlers();
 
 -- Filter column: range conditions, and the timestamp types.
 ALTER OPERATOR FAMILY filter_integer_ops USING turbovec ADD

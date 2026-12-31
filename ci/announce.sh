@@ -23,22 +23,9 @@ set -euo pipefail
 VERSION="${1:?usage: announce.sh VERSION}"
 VERSION="${VERSION#v}"
 REPO_WEB="https://codeberg.org/gregburd/pg_turbovec"
-CHANGELOG="CHANGELOG.md"
 
 # --- The CHANGELOG section for VERSION ----------------------------------------
-# Headings look like "## [2.13.0] — 2026-10-15". Print from the
-# heading whose version is exactly VERSION up to the next "## " heading.
-changelog_section() {
-  [ -f "$CHANGELOG" ] || return 0
-  awk -v ver="$VERSION" '
-    /^## / {
-      if (inblk) exit
-      h = $0; sub(/^## +\[?v?/, "", h); sub(/[^0-9A-Za-z.+-].*$/, "", h)
-      if (h == ver) inblk = 1
-    }
-    inblk { print }
-  ' "$CHANGELOG"
-}
+changelog_section() { bash "$(dirname "$0")/changelog-section.sh" "$VERSION"; }
 CHANGES="$(changelog_section)"
 
 # --- Gate: announce feature/major releases, not trivial patch bumps -----------
@@ -66,7 +53,7 @@ layer (WITH (lists = N)) that builds and queries indexes larger than RAM, and
 filtered/hybrid ANN via an in-kernel allowlist. It uses the same type and
 operator surface as pgvector and can coexist with it, including indexing an
 existing pgvector column through an expression index. Supports PostgreSQL 13
-through 18, with 19 (beta) experimental.
+through 19.
 
 Changes in ${VERSION}:
 

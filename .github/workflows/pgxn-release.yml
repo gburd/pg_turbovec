@@ -1,7 +1,7 @@
 name: pgxn-release
 
-# Publish the tagged release to PGXN. Needs the PGXN_USERNAME and
-# PGXN_PASSWORD repository secrets (a https://manager.pgxn.org account);
+# Publish the tagged release to PGXN, then create its GitHub release page.
+# Needs the PGXN_USERNAME and PGXN_PASSWORD repository secrets (a https://manager.pgxn.org account);
 # without them the job skips instead of failing.
 #
 # PGXN uploads happen here, on GitHub. .forgejo/workflows/release.yml also
@@ -13,7 +13,7 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: read
+  contents: write  # the release page
   actions: read   # ci/require-green.sh reads this commit's test.yml runs
 
 jobs:
@@ -102,3 +102,12 @@ jobs:
             409)   echo "::warning::this version is already on PGXN." ;;
             *)     echo "::error::PGXN upload failed (HTTP $code)"; exit 1 ;;
           esac
+
+      - name: Create the GitHub release
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash ci/changelog-section.sh "$GITHUB_REF_NAME" | tail -n +2 > /tmp/notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "pg_turbovec $GITHUB_REF_NAME" \
+            --notes-file /tmp/notes.md "pg_turbovec-${GITHUB_REF_NAME#v}.zip"

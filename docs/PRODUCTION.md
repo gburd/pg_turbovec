@@ -120,6 +120,35 @@ Operator class name maps to distance:
 
 Cosine is the most common for embedding search.
 
+### Grants for application roles
+
+A role that does not own the extension needs USAGE on its schema, for the
+types, operators, and functions, and SELECT on the tables it searches:
+
+```sql
+GRANT USAGE ON SCHEMA turbovec TO app;
+GRANT SELECT ON docs TO app;
+```
+
+`turbovec.knn()` and `turbovec.colbert_search()` run with the caller's
+privileges.  SELECT on only the id and vector columns is enough, but then
+each call builds its index anew: the check that a cached index is still
+current reads system columns, which needs SELECT on the whole table.
+
+Partition pruning reads one more table.  A role that calls
+`turbovec.nearest_partitions()` needs the first grant, and a role that calls
+`turbovec.refresh_partition_summary()` needs the second:
+
+```sql
+GRANT SELECT ON turbovec.partition_summary TO app;
+GRANT SELECT, INSERT, DELETE ON turbovec.partition_summary TO loader;
+```
+
+Do not grant SELECT on `turbovec.partition_summary` to PUBLIC.  It holds the
+mean vector of every summarized partition in the database, so any role could
+read a digest of tables it has no access to.  Row security on the
+partitioned table does not apply to it either.
+
 ---
 
 ## Column storage for vector columns

@@ -237,6 +237,9 @@ query cost ≈ (flat scan over the summaries, ms) + `Kp` ×
 per-partition IVF scan + merge. Recall depends on `Kp` exactly as IVF recall
 depends on `probes` — more probed partitions, higher recall, monotone.
 
+A role other than the extension's owner needs grants for both functions: see
+"Grants for application roles" in [`PRODUCTION.md`](PRODUCTION.md).
+
 ### Recall / pruning tradeoff — read this before pruning
 
 Pruning to `Kp < N` can miss a true neighbour if it lives in a partition whose

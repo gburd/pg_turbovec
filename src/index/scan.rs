@@ -684,7 +684,12 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
             oversample,
             crate::guc::RERANK_MULTIPLIER.get(),
         );
-        let k = k_oversampled.min(n_live.max(1)).max(1);
+        // An index built `WITH (assign_dups = M)` holds up to M entries of a
+        // row, so the nearest `k` rows take up to `k * M` entries.
+        let (_, _, _, dups) = crate::index::options::read((*scan).indexRelation);
+        let k = k_oversampled
+            .saturating_mul(dups.max(1) as usize)
+            .clamp(1, n_live.max(1));
 
         // Phase C operator-path allowlist: parse turbovec.allowlist
         // ONCE per scan (not per refill). None = unfiltered hot path.

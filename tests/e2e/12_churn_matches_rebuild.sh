@@ -51,6 +51,9 @@ check() { # check <table> <reloptions>
       -c "CREATE TABLE ${t}_res (phase text, id int, top int[])" \
       -c "INSERT INTO $t SELECT g, (g - 1) / 100, $(cvec "((g - 1) / 100)" g) FROM generate_series(1, $clusters * 100) g" \
       -c "CREATE INDEX ${t}_idx ON $t USING turbovec (emb turbovec.vec_cosine_ops) WITH ($2)"
+    # A VACUUM below frees nothing while the other sessions' statements still see
+    # the deleted rows, so free two clusters while nobody else is connected.
+    q -c "DELETE FROM $t WHERE cl IN (90, 91)" -c "VACUUM (INDEX_CLEANUP on) $t"
     blocks=$(q -c "SELECT pg_relation_size('$t') / current_setting('block_size')::int")
     dir=$(mktemp -d "$E2E_DIR/churn.XXXXXX")
     reader "$t" "$dir/stop" > "$dir/reader" 2>&1 &

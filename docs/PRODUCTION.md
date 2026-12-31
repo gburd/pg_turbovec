@@ -96,7 +96,7 @@ SET search_path = turbovec, public;
 CREATE TABLE docs (
     id   bigint PRIMARY KEY,
     body text,
-    emb  vector(1536)        -- dim must be a multiple of 8; 1..=16000
+    emb  vector              -- no (N); the index needs a multiple of 8 dims
 );
 
 -- One index per (table, column, bit_width) combo. bit_width=4 is
@@ -1048,36 +1048,48 @@ surfaced the real (scan-fatal) error in 2 s.
 
 ## Replication and standbys
 
-`pg_turbovec` indexes are crash-safe and replicate cleanly:
+### WAL and crash safety
 
-- `ambuild`, `aminsert` and `ambulkdelete` are all WAL-logged with
-  core record types.  [`DEPLOYING_ON_MANAGED_POSTGRES.md`](DEPLOYING_ON_MANAGED_POSTGRES.md)
-  has the details, and what differs for a scan on a standby.
-- **All index data is read through PostgreSQL's buffer manager**
-  (`ReadBufferExtended`) — no direct relfile `mmap`/`pread`. This is
-  the correct posture for hot standbys, managed/sandboxed Postgres,
-  and any environment that restricts direct file access; the buffer
-  manager is the single source of truth for page reads.
-- The per-backend cache (`turbovec.cache_size_mb`) is process-local,
-  so primary and standby backends maintain independent caches; no
-  shared-memory invalidation hazards.
-- Logical replication: `pg_turbovec` indexes are not replicated by
-  logical replication (PG doesn't replicate index DDL via logical
-  protocol). The subscriber's table will exist without the index;
-  re-create the index on the subscriber via `CREATE INDEX` once the
-  initial data sync finishes.
+Every change to an index is WAL-logged with core record types, so replay needs
+no extension code.  The main fork is written only through `GenericXLog`.  The
+one other call is `log_newpage_buffer`, for the single init-fork page of an
+`UNLOGGED` index, because generic WAL writes no record for an unlogged
+relation.  It emits the full-page image that the built-in index types emit for
+their unlogged indexes.  `scripts/drift-check.sh` (§ 11a) fails on any other
+WAL or storage call.
+
+### Queries on a standby
+
+- An index scan, `turbovec.knn()`, and `turbovec.colbert_search()` work on a
+  standby and give the primary's answers.  `turbovec.refresh_partition_summary()`
+  writes a table, so run it on the primary; the table replicates.
+- The library must be installed on the standby too, in the same version, and
+  preloaded there for the settings to exist.
+- Each backend has its own cache, on the standby as on the primary.  A replayed
+  change to the index makes the next query load it again.
+- When a VACUUM keeps moving rows while a query loads the index, the query may
+  briefly hold up WAL replay to get a consistent read.
+- VACUUM never shortens the index file, so its replay takes no lock on the
+  index that would block queries.
+- Before 2.17.2 a standby query could fail with "corrupt relfile", or crash its
+  session on a 1-bit index, while the primary wrote to the index.
+
+Logical replication does not copy indexes.  Create the index on the subscriber
+once the initial copy of the table has finished.
 
 Standby smoke test:
 
 ```sql
 -- On primary:
 CREATE EXTENSION pg_turbovec;
-CREATE TABLE t (id bigint PRIMARY KEY, emb vector(8));
+CREATE TABLE t (id bigint PRIMARY KEY, emb turbovec.vector);
 INSERT INTO t VALUES (1, '[1,0,0,0,0,0,0,0]'), (2, '[0,1,0,0,0,0,0,0]');
 CREATE INDEX t_idx ON t USING turbovec (emb turbovec.vec_cosine_ops);
 
 -- On standby (after replay catches up):
-SELECT id FROM t ORDER BY emb <=> '[1,0,0,0,0,0,0,0]'::turbovec.vector LIMIT 1;
+SET enable_seqscan = off;   -- or the planner skips the index of so small a table
+SELECT id FROM t
+ ORDER BY emb OPERATOR(turbovec.<=>) '[1,0,0,0,0,0,0,0]'::turbovec.vector LIMIT 1;
 -- expect: 1
 ```
 

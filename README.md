@@ -1029,8 +1029,8 @@ The `real[]` (or `text`) bridge is the supported interop path.
   past PostgreSQL's single-table ceiling to billions of vectors via
   hash-partitioning + per-partition indexes + native `Merge Append`.
 - [`docs/DEPLOYING_ON_MANAGED_POSTGRES.md`](docs/DEPLOYING_ON_MANAGED_POSTGRES.md)
-  - durability/replication, restricted-superuser compatibility, read
-  replicas, cancellation, and the memory / insert-cost model for
+  - what a platform needs to know about durability, restricted-superuser
+  compatibility, cancellation, and the memory / insert-cost model for
   managed or hosted PostgreSQL.
 - [`docs/PG_VERSION_SUPPORT.md`](docs/PG_VERSION_SUPPORT.md) - the
   per-major support matrix (PG 13-19).

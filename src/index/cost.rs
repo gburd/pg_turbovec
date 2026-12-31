@@ -223,23 +223,22 @@ pub(crate) unsafe extern "C-unwind" fn amcostestimate(
     let cpu_cost = scan_cpu_cost(scored_vectors, dim, bit_width, pg_sys::cpu_operator_cost);
     let startup_cost = 1.0 + (n_vectors as f64).log2().max(1.0);
 
-    // If the planner is considering this index without any
-    // ORDER BY operator (e.g. a `count(*)` or a non-distance
-    // restriction qual), we can't actually serve the scan — our
-    // `amrescan` short-circuits to an empty result set in that
-    // case. Advertise a cost large enough to lose every realistic
-    // alternative so the planner picks a seq scan or a btree
-    // primary-key scan instead. Without this, a 1 k-row INSERT
-    // can pick our AM for self-checks like `SELECT count(*)` and
-    // see zero rows, which surfaces as the bulk-insert
-    // "committed-but-invisible" symptom.
+    // Without an ORDER BY operator (e.g., `count(*)`) the index cannot serve
+    // the scan at all, so this path must lose to every other one, including a
+    // sequential scan the user disabled.  A disabled path costs disable_cost
+    // up to PostgreSQL 17, and counts as one disabled node since 18.  (Not
+    // infinity: the planner subtracts one of these costs from the other.)
     let has_orderby = !path.is_null() && !(*path).indexorderbys.is_null();
     if !has_orderby {
-        *index_startup_cost = pg_sys::disable_cost;
-        *index_total_cost = pg_sys::disable_cost;
+        *index_startup_cost = 1e30;
+        *index_total_cost = 1e30;
         *index_selectivity = 1.0;
         *index_correlation = 0.0;
         *index_pages = 1.0;
+        #[cfg(any(feature = "pg18", feature = "pg19"))]
+        if !path.is_null() {
+            (*path).path.disabled_nodes = 2;
+        }
         return;
     }
 

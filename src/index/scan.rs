@@ -428,37 +428,15 @@ pub(crate) unsafe extern "C-unwind" fn amrescan(
         crate::index::filter::record_unfiltered();
     }
 
-    // If the planner chose us without an ORDER BY operator (e.g. a
-    // count(*) over an indexed column), produce an empty result
-    // rather than ERROR. The executor falls through to whatever else
-    // can satisfy the query; fetched=true on entry to amgettuple
-    // short-circuits to an immediate `false` return.
-    //
-    // v2.17.0: with a filter column, `WHERE col = v` alone is an index
-    // clause, so the planner can build such a path (costed at
-    // disable_cost, it wins only when every alternative is disabled, e.g.
-    // `enable_seqscan = off` on PG 18+, where disabled nodes are counted).
-    // An empty result would then be WRONG: the rows exist.  Refuse instead.
-    if (norderbys < 1 || orderbys.is_null()) && (*opaque).filter.is_some() {
+    // `amcostestimate` keeps the planner away from such a scan.  An empty result
+    // would be wrong, since the rows exist, so refuse.
+    if norderbys < 1 || orderbys.is_null() {
         ereport!(
             PgLogLevel::ERROR,
             PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
-            "a turbovec index can serve its filter column only together with ORDER BY on the vector column",
-            "Create a btree index on the filter column, or re-enable the plan types you disabled (e.g. enable_seqscan)."
+            "a turbovec index can only serve a query with ORDER BY on the vector column",
+            "Re-enable the plan types you disabled (e.g., enable_seqscan); for a filter alone, create a btree index on its column."
         );
-    }
-    if norderbys < 1 || orderbys.is_null() {
-        (*opaque).query.clear();
-        (*opaque).results.clear();
-        (*opaque).distances.clear();
-        (*opaque).cursor = 0;
-        (*opaque).fetched = true;
-        (*opaque).arc = None;
-        (*opaque).current_k = 0;
-        (*opaque).n_live = 0;
-        (*opaque).emitted.clear();
-        (*opaque).allow = None;
-        return;
     }
     let order = orderbys.add(0);
     let datum = (*order).sk_argument;

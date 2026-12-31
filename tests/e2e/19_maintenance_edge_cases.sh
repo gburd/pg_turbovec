@@ -84,14 +84,16 @@ SQL
     expect "REINDEX after deleting the first $rows rows, older snapshot" "$(echo "$got" | tr '\n' ' ')" "snapshot top:3 "
 done
 
-# A HOT update of the tokens before the ColBERT index exists.
-tok() { echo "ARRAY[turbovec.l2_normalize($(vec "$1"))]"; }
+# A HOT update of the tokens before the ColBERT index exists.  The shortlist must
+# be short to notice, so the documents are far apart (how near ties rank depends
+# on the CPU), and the new tokens point away from the old ones.
+tok() { echo "ARRAY[turbovec.l2_normalize($(cvec "$1" "$1"))]"; }
 q -c "DROP TABLE IF EXISTS cx" -c "CREATE TABLE cx (id bigint, tokens turbovec.vector[]) WITH (fillfactor = 50)" \
   -c "INSERT INTO cx SELECT g, $(tok g) FROM generate_series(1, 300) g"
 got=$(q <<SQL
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 SELECT 'rows:' || count(*) FROM cx;
-\! psql -X -q -c "UPDATE cx SET tokens = ARRAY[turbovec.l2_normalize($(vec 5000.5))] WHERE id = 7" -c "CREATE INDEX cx_idx ON cx USING turbovec (tokens turbovec.vec_colbert_ops) WITH (lists = 4)" 2> /dev/null
+\! psql -X -q -c "UPDATE cx SET tokens = ARRAY[turbovec.l2_normalize($(cvec 7 7 | sed 's|/ 2147483648|/ -2147483648|'))] WHERE id = 7" -c "CREATE INDEX cx_idx ON cx USING turbovec (tokens turbovec.vec_colbert_ops) WITH (lists = 4)" 2> /dev/null
 SELECT 'first:' || id FROM turbovec.colbert_search('cx'::regclass, 'id', 'tokens', $(tok 7), 1, 8);
 COMMIT;
 SQL
@@ -107,3 +109,15 @@ expect "turbovec_check on an empty 1-bit index after a crash" \
     "$(q -c "SELECT n_vectors || ' ' || is_corrupt FROM turbovec.turbovec_check('ub_idx'::regclass)" 2>&1)" "0 false"
 q -c "INSERT INTO ub VALUES (1, $(vec 1))"
 expect "and it takes rows" "$(found ub 1)" "1"
+
+# A vacuumed table makes an index-only scan look free, but this index cannot
+# count: with sequential scans disabled the planner must still use one.
+mk ct "" "bit_width = 4"
+q -c "VACUUM ANALYZE ct"
+for sql in "SELECT count(*) FROM ct" "SELECT count(*) FROM (SELECT * FROM ct) s" "SELECT count(*) FROM ct WHERE emb IS NOT NULL"; do
+    expect "enable_seqscan = off: $sql" "$(q -c "SET enable_seqscan = off" -c "$sql" 2>&1)" "2000"
+done
+q -c "CREATE TABLE cp AS SELECT id, id % 10 AS tenant, emb FROM ct" \
+  -c "CREATE INDEX cp_idx ON cp USING turbovec (emb turbovec.vec_cosine_ops) WHERE tenant = 5" -c "VACUUM ANALYZE cp"
+expect "enable_seqscan = off: the predicate of a partial index" \
+    "$(q -c "SET enable_seqscan = off" -c "SELECT id FROM cp WHERE tenant = 5" 2>&1 | wc -l)" "200"

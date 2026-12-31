@@ -11398,15 +11398,10 @@ mod tests {
     }
 
     /// With a filter column, `WHERE col = v` alone (no ORDER BY) is an index
-    /// clause.  PG 18+ counts disabled plan nodes, so with `enable_seqscan =
-    /// off` and no btree the planner picks the turbovec index for it (its
-    /// disable_cost no longer loses to a disabled seq scan).  The scan must
-    /// refuse rather than return an empty result while 100 rows match: before
-    /// the guard this returned 0.
+    /// clause, but the index cannot serve it.  Even with sequential scans
+    /// disabled and no btree, the planner must not choose the index.
     #[pg_test]
-    #[cfg(any(feature = "pg18", feature = "pg19"))]
-    #[should_panic(expected = "can serve its filter column only together with ORDER BY")]
-    fn filter_column_without_order_by_refuses_instead_of_returning_nothing() {
+    fn filter_column_without_order_by_uses_another_plan() {
         use_turbovec();
         filter_make_corpus("fc_nob");
         Spi::run("CREATE INDEX fc_nob_idx ON fc_nob USING turbovec (emb vec_cosine_ops, tenant)")
@@ -11414,8 +11409,7 @@ mod tests {
         Spi::run("DROP INDEX fc_nob_tenant").unwrap();
         Spi::run("SET enable_seqscan = off").unwrap();
         let n = Spi::get_one::<i64>("SELECT count(*) FROM fc_nob WHERE tenant = 7").unwrap();
-        // Not the expected message, so the should_panic check fails here.
-        panic!("the turbovec scan returned a count of {n:?} instead of refusing");
+        assert_eq!(n, Some(100));
     }
 
     /// Shapes the filtered scan does not serve are refused at CREATE INDEX.

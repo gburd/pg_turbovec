@@ -176,9 +176,7 @@ refilling, at a much higher latency.)
 - Column 1 must be the vector column; a non-vector first column, or a second
   vector column, is refused at `CREATE INDEX`.
 - The index serves the filter only together with `ORDER BY` on the vector
-  column.  A plain `WHERE col = v` should use the btree; if every other plan
-  type is disabled and the planner still picks the turbovec index, the scan
-  raises an error rather than return nothing.
+  column.  A plain `WHERE col = v` should use the btree.
 - Flat, IVF and 1-bit indexes only.  The ColBERT and (deprecated) graph kinds
   refuse a filter column.
 - Equality only.  Ranges, `IN (...)` and several predicates still post-filter

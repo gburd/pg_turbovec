@@ -117,8 +117,6 @@ impl InOutFuncs for Bitvec {
             buffer.push(if bit == 1 { '1' } else { '0' });
         }
     }
-
-    const NULL_ERROR_MESSAGE: Option<&'static str> = Some("NULL is not a valid bitvec value");
 }
 
 // ---------------------------------------------------------------------

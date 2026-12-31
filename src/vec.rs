@@ -110,8 +110,6 @@ impl InOutFuncs for Vector {
         }
         buffer.push(']');
     }
-
-    const NULL_ERROR_MESSAGE: Option<&'static str> = Some("NULL is not a valid vector value");
 }
 
 /// Parse a `'[a, b, c]'`-formatted vector literal.
@@ -148,9 +146,30 @@ pub(crate) fn parse_vec(s: &str) -> Result<::std::vec::Vec<f32>, String> {
 }
 
 #[cfg(any(test, feature = "pg_test"))]
+#[pgrx::pg_schema]
 mod tests {
     #[allow(unused_imports)]
     use super::*;
+
+    /// SQL NULL is a value of every type here: a NULL literal, an INSERT, and
+    /// an UPDATE all go through the input function (COPY does too, see
+    /// tests/e2e/09_dump_restore.sh).
+    #[pg_test]
+    fn null_is_accepted_by_every_type() {
+        for ty in ["vector", "halfvec", "sparsevec", "bitvec"] {
+            Spi::run(&format!(
+                "CREATE TEMP TABLE null_{ty} (id int, v turbovec.{ty}); \
+                 INSERT INTO null_{ty} VALUES (1, NULL), (2, NULL); \
+                 UPDATE null_{ty} SET v = NULL WHERE id = 2"
+            ))
+            .unwrap();
+            let nulls: Option<i64> = Spi::get_one(&format!(
+                "SELECT count(*) FROM null_{ty} WHERE v IS NULL AND NULL::turbovec.{ty} IS NULL"
+            ))
+            .unwrap();
+            assert_eq!(nulls, Some(2), "{ty}");
+        }
+    }
 
     #[test]
     fn parse_basic() {

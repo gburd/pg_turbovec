@@ -215,14 +215,17 @@ impl HalfvecAccum {
 }
 
 #[pg_extern(immutable, parallel_safe)]
-fn halfvec_accum(state: Option<HalfvecAccum>, value: Halfvec) -> HalfvecAccum {
+fn halfvec_accum(state: Option<HalfvecAccum>, value: Option<Halfvec>) -> Option<HalfvecAccum> {
+    let Some(value) = value else {
+        return state;
+    };
     let mut state = state.unwrap_or_default();
     state.ensure_dim(value.dim(), "halfvec_accum");
     for (s, v) in state.sum.iter_mut().zip(value.as_slice().iter()) {
         *s += f64::from(f32::from(*v));
     }
     state.count += 1;
-    state
+    Some(state)
 }
 
 #[pg_extern(immutable, parallel_safe)]

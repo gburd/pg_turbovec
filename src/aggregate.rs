@@ -74,16 +74,20 @@ impl VecAccum {
 /// initial NULL state — otherwise CREATE AGGREGATE rejects the
 /// definition with "must not omit initial value when transition
 /// function is strict and transition type is not compatible with
-/// input type".
+/// input type". Being non-strict, it also gets the NULL rows, which it
+/// skips.
 #[pg_extern(immutable, parallel_safe)]
-fn vec_accum(state: Option<VecAccum>, value: Vector) -> VecAccum {
+fn vec_accum(state: Option<VecAccum>, value: Option<Vector>) -> Option<VecAccum> {
+    let Some(value) = value else {
+        return state;
+    };
     let mut state = state.unwrap_or_default();
     state.ensure_dim(value.dim(), "vec_accum");
     for (s, v) in state.sum.iter_mut().zip(value.as_slice().iter()) {
         *s += f64::from(*v);
     }
     state.count += 1;
-    state
+    Some(state)
 }
 
 /// `state := vec_combine(s1, s2)` for parallel aggregation.
@@ -167,3 +171,39 @@ extension_sql!(
         vec_sum_finalfn
     ]
 );
+
+#[cfg(any(test, feature = "pg_test"))]
+#[pgrx::pg_schema]
+mod tests {
+    #[allow(unused_imports)]
+    use super::*;
+
+    /// NULL rows are skipped wherever they come, and an input of only NULLs
+    /// gives NULL, for every aggregate on every type.
+    #[pg_test]
+    fn aggregates_skip_null_rows() {
+        for (call, a, b, want) in [
+            ("avg(v::turbovec.vector)", "[1,2]", "[3,6]", "[2, 4]"),
+            ("sum(v::turbovec.vector)", "[1,2]", "[3,6]", "[4, 8]"),
+            ("avg(v::turbovec.halfvec)", "[1,2]", "[3,6]", "[2, 4]"),
+            ("sum(v::turbovec.halfvec)", "[1,2]", "[3,6]", "[4, 8]"),
+            (
+                "sum(v::turbovec.sparsevec)",
+                "{1:1}/2",
+                "{1:1,2:3}/2",
+                "{1:2,2:3}/2",
+            ),
+        ] {
+            let got: Option<String> = Spi::get_one(&format!(
+                "SELECT turbovec.{call}::text FROM (VALUES (NULL), ('{a}'), (NULL), ('{b}')) t(v)"
+            ))
+            .unwrap();
+            assert_eq!(got.as_deref(), Some(want), "{call}");
+            let got: Option<String> = Spi::get_one(&format!(
+                "SELECT turbovec.{call}::text FROM (VALUES (NULL::text), (NULL)) t(v)"
+            ))
+            .unwrap();
+            assert_eq!(got, None, "{call} over NULLs only");
+        }
+    }
+}

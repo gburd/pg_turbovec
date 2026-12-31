@@ -6794,11 +6794,6 @@ mod tests {
 
     /// `avg(vector)` over an empty table returns NULL (matches the
     /// SQL spec: aggregate of zero rows is NULL).
-    ///
-    /// Note: `vector` itself is `NOT NULL` by design — the type
-    /// input function rejects NULL — so we cannot test "avg over
-    /// rows of NULL values" the way we could with int4. Empty-table
-    /// avg is the closest analogue.
     #[pg_test]
     fn aggregate_avg_empty_is_null() {
         use_turbovec();
@@ -7321,8 +7316,6 @@ mod tests {
     fn distance_cache_null_and_markings_unchanged() {
         use_turbovec();
         Spi::run("CREATE TABLE qc_null (id int, tv vector)").unwrap();
-        // NULL rows via an omitted column: PG runs a type's input function
-        // even for a NULL literal, and Vector's rejects it (pre-existing).
         Spi::run("INSERT INTO qc_null VALUES (1, '[1,2]')").unwrap();
         Spi::run("INSERT INTO qc_null (id) VALUES (2)").unwrap();
         Spi::run("INSERT INTO qc_null VALUES (3, '[3,4]')").unwrap();

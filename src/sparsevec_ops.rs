@@ -197,14 +197,20 @@ impl SparsevecAccum {
 }
 
 #[pg_extern(immutable, parallel_safe)]
-fn sparsevec_accum(state: Option<SparsevecAccum>, value: Sparsevec) -> SparsevecAccum {
+fn sparsevec_accum(
+    state: Option<SparsevecAccum>,
+    value: Option<Sparsevec>,
+) -> Option<SparsevecAccum> {
+    let Some(value) = value else {
+        return state;
+    };
     let mut state = state.unwrap_or_default();
     state.ensure_dim(value.dim());
     for (i, idx) in value.indices.iter().enumerate() {
         state.sum[*idx as usize] += f64::from(value.values[i]);
     }
     state.count += 1;
-    state
+    Some(state)
 }
 
 #[pg_extern(immutable, parallel_safe)]

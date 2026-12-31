@@ -131,8 +131,6 @@ impl InOutFuncs for Sparsevec {
         buffer.push('/');
         buffer.push_str(&self.dim.to_string());
     }
-
-    const NULL_ERROR_MESSAGE: Option<&'static str> = Some("NULL is not a valid sparsevec value");
 }
 
 /// Parse the pgvector-format `'{i1:v1, i2:v2}/dim'` literal. Returns

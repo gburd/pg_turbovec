@@ -130,6 +130,4 @@ impl InOutFuncs for Halfvec {
         }
         buffer.push(']');
     }
-
-    const NULL_ERROR_MESSAGE: Option<&'static str> = Some("NULL is not a valid halfvec value");
 }

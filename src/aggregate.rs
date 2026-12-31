@@ -90,35 +90,51 @@ fn vec_accum(state: Option<VecAccum>, value: Option<Vector>) -> Option<VecAccum>
     Some(state)
 }
 
+/// A partial aggregate state: an element-wise sum and the number of values in
+/// it.
+pub(crate) trait Accum {
+    fn sum_and_count(&mut self) -> (&mut Vec<f64>, &mut i64);
+}
+
+impl Accum for VecAccum {
+    fn sum_and_count(&mut self) -> (&mut Vec<f64>, &mut i64) {
+        (&mut self.sum, &mut self.count)
+    }
+}
+
+/// Merge two partial states, for the combine function named `op`.
+pub(crate) fn combine<S: Accum>(op: &str, s1: Option<S>, s2: Option<S>) -> Option<S> {
+    let (mut a, mut b) = match (s1, s2) {
+        (Some(a), Some(b)) => (a, b),
+        (a, b) => return a.or(b),
+    };
+    if *a.sum_and_count().1 == 0 {
+        return Some(b);
+    }
+    let (b_sum, b_count) = b.sum_and_count();
+    if *b_count == 0 {
+        return Some(a);
+    }
+    let (a_sum, a_count) = a.sum_and_count();
+    if a_sum.len() != b_sum.len() {
+        error!(
+            "{op}: cannot merge accumulators of different dimensions ({} vs {})",
+            a_sum.len(),
+            b_sum.len()
+        );
+    }
+    for (x, y) in a_sum.iter_mut().zip(b_sum.iter()) {
+        *x += *y;
+    }
+    *a_count += *b_count;
+    Some(a)
+}
+
 /// `state := vec_combine(s1, s2)` for parallel aggregation.
 /// Both operands are nullable for symmetry with the SQL machinery.
 #[pg_extern(immutable, parallel_safe)]
 fn vec_combine(s1: Option<VecAccum>, s2: Option<VecAccum>) -> Option<VecAccum> {
-    match (s1, s2) {
-        (None, None) => None,
-        (Some(s), None) | (None, Some(s)) => Some(s),
-        (Some(a), Some(b)) => {
-            if a.count == 0 {
-                return Some(b);
-            }
-            if b.count == 0 {
-                return Some(a);
-            }
-            let mut out = a;
-            if out.sum.len() != b.sum.len() {
-                error!(
-                    "vec_combine: cannot merge accumulators of different dimensions ({} vs {})",
-                    out.sum.len(),
-                    b.sum.len()
-                );
-            }
-            for (x, y) in out.sum.iter_mut().zip(b.sum.iter()) {
-                *x += *y;
-            }
-            out.count += b.count;
-            Some(out)
-        }
-    }
+    combine("vec_combine", s1, s2)
 }
 
 /// Final function for `avg(vector)` — divides the running sum by

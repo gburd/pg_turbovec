@@ -49,11 +49,6 @@ impl Bitvec {
         Self { n_bits, bytes }
     }
 
-    #[inline]
-    pub fn n_bits(&self) -> i32 {
-        self.n_bits
-    }
-
     /// Number of 1-bits.
     pub fn popcount(&self) -> u64 {
         let mut count: u64 = 0;

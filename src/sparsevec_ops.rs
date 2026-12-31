@@ -8,6 +8,7 @@
 use pgrx::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::aggregate::{Accum, combine};
 use crate::sparsevec::Sparsevec;
 use crate::vec::Vector;
 
@@ -213,32 +214,18 @@ fn sparsevec_accum(
     Some(state)
 }
 
+impl Accum for SparsevecAccum {
+    fn sum_and_count(&mut self) -> (&mut ::std::vec::Vec<f64>, &mut i64) {
+        (&mut self.sum, &mut self.count)
+    }
+}
+
 #[pg_extern(immutable, parallel_safe)]
 fn sparsevec_combine(
     s1: Option<SparsevecAccum>,
     s2: Option<SparsevecAccum>,
 ) -> Option<SparsevecAccum> {
-    match (s1, s2) {
-        (None, None) => None,
-        (Some(s), None) | (None, Some(s)) => Some(s),
-        (Some(a), Some(b)) => {
-            if a.count == 0 {
-                return Some(b);
-            }
-            if b.count == 0 {
-                return Some(a);
-            }
-            let mut out = a;
-            if out.dim != b.dim {
-                error!("sparsevec_combine: dim mismatch ({} vs {})", out.dim, b.dim);
-            }
-            for (x, y) in out.sum.iter_mut().zip(b.sum.iter()) {
-                *x += *y;
-            }
-            out.count += b.count;
-            Some(out)
-        }
-    }
+    combine("sparsevec_combine", s1, s2)
 }
 
 #[pg_extern(immutable, parallel_safe)]

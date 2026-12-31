@@ -9,6 +9,7 @@ use half::f16;
 use pgrx::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::aggregate::{Accum, combine};
 use crate::halfvec::{Halfvec, MAX_DIM};
 use crate::kernels;
 use crate::vec::Vector;
@@ -228,33 +229,15 @@ fn halfvec_accum(state: Option<HalfvecAccum>, value: Option<Halfvec>) -> Option<
     Some(state)
 }
 
+impl Accum for HalfvecAccum {
+    fn sum_and_count(&mut self) -> (&mut ::std::vec::Vec<f64>, &mut i64) {
+        (&mut self.sum, &mut self.count)
+    }
+}
+
 #[pg_extern(immutable, parallel_safe)]
 fn halfvec_combine(s1: Option<HalfvecAccum>, s2: Option<HalfvecAccum>) -> Option<HalfvecAccum> {
-    match (s1, s2) {
-        (None, None) => None,
-        (Some(s), None) | (None, Some(s)) => Some(s),
-        (Some(a), Some(b)) => {
-            if a.count == 0 {
-                return Some(b);
-            }
-            if b.count == 0 {
-                return Some(a);
-            }
-            let mut out = a;
-            if out.sum.len() != b.sum.len() {
-                error!(
-                    "halfvec_combine: cannot merge accumulators of different dimensions ({} vs {})",
-                    out.sum.len(),
-                    b.sum.len()
-                );
-            }
-            for (x, y) in out.sum.iter_mut().zip(b.sum.iter()) {
-                *x += *y;
-            }
-            out.count += b.count;
-            Some(out)
-        }
-    }
+    combine("halfvec_combine", s1, s2)
 }
 
 #[pg_extern(immutable, parallel_safe)]

@@ -1,0 +1,12 @@
+native-2.19 cosine build=8s search_k=32 recall@10=1.0000 p50=23.30ms
+native-2.19 cosine build=8s search_k=100 recall@10=1.0000 p50=39.23ms
+native-2.19 cosine build=8s search_k=400 recall@10=1.0000 p50=39.18ms
+['Limit  (cost=20.93..26.57 rows=10 width=16)', '  ->  Index Scan using rx on items_tv  (cost=20.93..563770.93 rows=1000000 width=16)']
+native-2.19 l2 build=7s search_k=32 recall@10=1.0000 p50=22.96ms
+native-2.19 l2 build=7s search_k=100 recall@10=1.0000 p50=38.82ms
+native-2.19 l2 build=7s search_k=400 recall@10=1.0000 p50=38.85ms
+['Limit  (cost=20.93..26.57 rows=10 width=16)', '  ->  Index Scan using rx on items_tv  (cost=20.93..563770.93 rows=1000000 width=16)']
+native-2.19 ip build=7s search_k=32 recall@10=0.9945 p50=22.80ms
+native-2.19 ip build=7s search_k=100 recall@10=0.9980 p50=38.72ms
+native-2.19 ip build=7s search_k=400 recall@10=0.9980 p50=38.74ms
+['Limit  (cost=20.93..26.57 rows=10 width=16)', '  ->  Index Scan using rx on items_tv  (cost=20.93..563770.93 rows=1000000 width=16)']

@@ -296,12 +296,6 @@ should Just Work; the test is the deliverable.
 
 ### Other Phase 14+ items
 
-- **Binary-compatible `vector` varlena layout** — replace the
-  v0.x CBOR-derived storage with the pgvector-compatible
-  `[i32 vl_len_, i16 dim, i16 unused, f32[dim]]` layout. Adds
-  zero-copy casts to/from `pgvector.vector` when both extensions
-  are installed and reduces storage overhead by ~10–15%. Pure
-  data-layout change; does not need pgrx index AM expertise.
 - **Parallel `ambuild`** via
   `index_build_range_scan(parallel = true)` and a shared
   `BuildState`. Material wins on multi-million-row builds.

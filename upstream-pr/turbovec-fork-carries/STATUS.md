@@ -110,3 +110,16 @@ masked search with a large `k` gains.  Not filed.
 
 `gburd/turbovec:emeans-pr`, the branch for issue #570, now has the parallel
 assignment and `cluster_emeans_cancellable` as well.
+
+## 2026-12-31: upstream check, nothing to merge
+
+upstream `main` is still `c3b043b` (1.1.2), an ancestor of `0c6ca16`.  The fork
+is 16 commits ahead and none behind; upstream has adopted no carry.
+
+Upstream issue #569 (concurrent `search()` calls deadlock after `prepare()` on
+the staged 4-bit route) needs several threads that search ONE index from the same
+rayon pool.  pg_turbovec does not do that: a backend searches from one thread, and
+the parallel out-of-core scan gives each task an index of its own.  20 rounds of
+40 parallel scans after inserts on an AVX-512 VBMI host finished
+(`benches/results/pgvector_column_20261231/raw/dead.txt`).  Take upstream's fix
+when there is one.

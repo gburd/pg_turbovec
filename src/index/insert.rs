@@ -78,10 +78,7 @@ unsafe fn aminsert_impl(
         let id = pgrx::itemptr::item_pointer_to_u64(*heap_tid);
         return insert_colbert_row(index_relation, datum, id);
     }
-    let value: Option<Vector> = pgrx::FromDatum::from_datum(datum, false);
-    let Some(value) = value else {
-        return false;
-    };
+    let value = Vector::from_index_datum(datum);
 
     let dim = value.dim();
     if dim % 8 != 0 {

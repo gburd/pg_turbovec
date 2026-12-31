@@ -2021,10 +2021,7 @@ unsafe fn build_callback_inner(
         return;
     }
 
-    let value: Option<Vector> = pgrx::FromDatum::from_datum(datum, false);
-    let Some(value) = value else {
-        return;
-    };
+    let value = Vector::from_index_datum(datum);
 
     let row_dim = value.dim();
     if row_dim == 0 || !state.accept(alive, row_dim) {

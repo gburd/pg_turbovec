@@ -303,8 +303,10 @@ pub(crate) unsafe extern "C-unwind" fn amcostestimate(
         return;
     }
 
-    *index_startup_cost = startup_cost + lookup_cost;
-    *index_total_cost = startup_cost + lookup_cost + cpu_cost;
+    // All the scoring happens before the first row comes out, so a LIMIT
+    // saves none of it.
+    *index_startup_cost = startup_cost + lookup_cost + cpu_cost;
+    *index_total_cost = *index_startup_cost;
 
     // Phase Z4: report the fraction of the table this scan will return,
     // instead of a hardcoded 0.0.

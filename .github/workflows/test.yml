@@ -189,4 +189,8 @@ jobs:
           PGC=$(cargo pgrx info pg-config pg${{ matrix.pg }})
           cargo pgrx install --pg-config "$PGC" \
               --no-default-features --features "pg${{ matrix.pg }}"
+          # pgvector 1.0.0 needs PostgreSQL 15.
+          git clone -q --depth 1 -b ${{ matrix.pg < 15 && 'v0.8.7' || 'v1.0.0' }} \
+              https://github.com/pgvector/pgvector "$RUNNER_TEMP/pgvector"
+          make -s -j4 -C "$RUNNER_TEMP/pgvector" OPTFLAGS="" PG_CONFIG="$PGC" install
           bash tests/e2e/run.sh "$PGC"

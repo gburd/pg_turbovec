@@ -3,19 +3,15 @@
 A pragmatic, copy-paste-friendly guide to running the two
 extensions side-by-side and migrating columns and queries.
 
-`pg_turbovec` and `pgvector` use compatible *text* representations
-(`'[1, 2, 3]'`) but different *binary* varlena layouts. That means:
+There are two ways, and the first is enough for most users:
 
-- Casting via `text` or `real[]` is always safe.
-- Direct binary cast (`vector::vector`) is **not** supported, and
-  none is scheduled: the planned on-disk format
-  (`docs/design/RAW_VECTOR_VARLENA.md`) deliberately does not share
-  pgvector's byte layout, so an older binary can never silently
-  misread one as the other.
+- **Keep your pgvector columns** and build turbovec indexes on them (§ 2).
+- **Convert the column** to `turbovec.vector` (§ 3).  This is needed only for
+  this extension's own functions, such as `turbovec.knn()`.
 
-Use the `real[]` bridge — the conversion is O(dim). To index an existing
-pgvector column without adding a second column, see § 11 (expression
-index over the cast).
+The two types have the same *text* representation (`'[1, 2, 3]'`) but different
+*binary* layouts, so convert between them through `real[]` or `text`.  There is
+no direct cast.
 
 ## 1. Coexistence
 
@@ -32,7 +28,86 @@ SELECT '[1,2,3]'::turbovec.vector <-> '[1,2,3]'::turbovec.vector;  -- pg_turbove
 
 both compile and resolve to their respective implementations.
 
-## 2. Convert a single column
+## 2. Index a pgvector column
+
+Since v2.20.0 a turbovec index can be built on a column of pgvector's own
+`vector` type:
+
+```sql
+CREATE EXTENSION vector;             -- if it is not there yet
+SELECT turbovec.enable_pgvector();   -- once per database, as superuser
+
+CREATE INDEX CONCURRENTLY docs_emb_tv_idx ON docs
+    USING turbovec (embedding vector_cosine_ops) WITH (bit_width = 4);
+
+SELECT id FROM docs ORDER BY embedding <=> $1 LIMIT 10;   -- unchanged
+```
+
+`enable_pgvector()` creates four operator classes in pgvector's schema, with
+pgvector's names: `vector_cosine_ops` (`<=>`), `vector_ip_ops` (`<#>`),
+`vector_l2_ops` (`<->`), and `vector_l1_ops` (`<+>`, pgvector 0.7.0 or later).
+None is the default, so name one in `CREATE INDEX`.  Everything else works as
+on a `turbovec.vector` column: `lists`, `bit_width`, a filter column, inserts,
+and VACUUM.  The number of dimensions must be a multiple of 8.
+
+**With a pgvector index on the same column**, the planner takes the one with the
+lower estimated cost.  On 1M x 768-d vectors it chose HNSW over a flat turbovec
+index, but an IVF turbovec index (`lists = 1000`) over HNSW, and HNSW was the
+faster one in our measurements.  Check with `EXPLAIN`.  To compare them, hide one
+for a single transaction:
+
+```sql
+BEGIN;
+DROP INDEX docs_emb_hnsw_idx;   -- locks the table until the ROLLBACK
+EXPLAIN ANALYZE SELECT id FROM docs ORDER BY embedding <=> $1 LIMIT 10;
+ROLLBACK;
+```
+
+**Do not use `vector_ip_ops` if the lengths of your vectors vary.**  The index
+compares angles only; pgvector's indexes do not have this limit.  Recall@10 on 200k real
+768-d vectors rescaled to random lengths, default settings:
+
+| lengths (1st to 99th percentile) | `vector_ip_ops` | `vector_l2_ops` | HNSW, `vector_ip_ops` |
+|---|---|---|---|
+| all equal | 1.000 | 1.000 | 0.928 |
+| 0.89 to 1.12 | 0.984 | 1.000 | 0.957 |
+| 0.79 to 1.26 | 0.785 | 1.000 | 0.964 |
+| 0.63 to 1.59 | 0.383 | 1.000 | 0.988 |
+
+L2 held up here, but fell to 0.58 on random 64-d vectors of very different
+lengths, so measure it on yours.  `vector_cosine_ops` is not affected.  To see the
+lengths: `SELECT min(vector_norm(embedding)), max(vector_norm(embedding)) FROM docs;`
+
+**pgvector's `halfvec`** has no operator class of its own.  Index the cast, and
+write the same cast in the query:
+
+```sql
+CREATE INDEX ON docs USING turbovec ((embedding_half::vector(1536)) vector_cosine_ops);
+SELECT id FROM docs ORDER BY embedding_half::vector(1536) <=> $1 LIMIT 10;
+```
+
+**An index made for an earlier version** on `(embedding::real[]::turbovec.vector)`
+keeps working.  The direct index is several times faster, because it doesn't
+convert each candidate row.  On 1M x 768-d vectors (flat, 4-bit, everything in
+memory, one client):
+
+| | index build | median query, `search_k = 32` | `search_k = 100` | recall@10 |
+|---|---|---|---|---|
+| pgvector column, direct | 6 s | 9.4 ms | 11.6 ms | 1.000 |
+| `turbovec.vector` column | 8 s | 23.7 ms | 39.8 ms | 1.000 |
+| pgvector column, expression | 32 s | 35.9 ms | 64.4 ms | 1.000 |
+
+Scripts and raw output: `benches/results/pgvector_column_20261231/`.
+
+**Dump and restore.**  The operator classes do not belong to either extension, so
+`pg_dump` includes them and the restore needs no extra step.  It must run as
+superuser.  After `ALTER EXTENSION vector SET SCHEMA` they stay in the old schema
+and keep working.  `DROP EXTENSION vector` refuses while they exist; `CASCADE` drops
+them with their indexes, and `enable_pgvector()` creates them again.  An older
+pg_turbovec library cannot read these indexes and raises an error, so drop them
+before going back to a version before 2.20.0.
+
+## 3. Convert a single column
 
 Most pgvector tables look like:
 
@@ -75,7 +150,7 @@ BEGIN
 END$$;
 ```
 
-## 3. Build a turbovec index
+## 4. Build a turbovec index
 
 ```sql
 CREATE INDEX CONCURRENTLY docs_emb_tv_idx
@@ -90,7 +165,7 @@ one:
 DROP INDEX docs_emb_idx;
 ```
 
-## 4. Migrate queries
+## 5. Migrate queries
 
 | pgvector                                              | pg_turbovec                                              |
 |-------------------------------------------------------|----------------------------------------------------------|
@@ -148,7 +223,7 @@ allowlist path is flat-only (no IVF) and is the `turbovec.knn`
 function, not the `ORDER BY` operator; for known filter values a
 partial index is usually the better default.
 
-## 5. Aggregates
+## 6. Aggregates
 
 ```sql
 -- Centroid (centre of mass).
@@ -162,7 +237,7 @@ SELECT sum(embedding_tv) FROM docs;
 they preserve precision better than pgvector's `f32` accumulators
 on corpora ≥ 1 M rows.
 
-## 6. Coexistence checklist
+## 7. Coexistence checklist
 
 | Item                     | pgvector | pg_turbovec | Notes                                  |
 |--------------------------|---------:|------------:|----------------------------------------|
@@ -176,7 +251,7 @@ on corpora ≥ 1 M rows.
 | `subvector`              | yes      | yes         | identical SQL signature                |
 | JSONB casts              | no       | yes         | `vec_to_jsonb`, `jsonb_to_vec` |
 
-## 7. When **not** to migrate
+## 8. When **not** to migrate
 
 - You depend on pgvector's `halfvec` (16-bit float) or `sparsevec`
   types — pg_turbovec doesn't expose those.
@@ -190,7 +265,7 @@ on corpora ≥ 1 M rows.
 For everyone else, the storage savings and in-kernel filtered
 search make the swap worthwhile.
 
-## 8. Hybrid & multivector search
+## 9. Hybrid & multivector search
 
 pg_turbovec ships the breadth pieces VectorChord/Qdrant lead on, at
 the SQL layer (see [`HYBRID_SEARCH.md`](HYBRID_SEARCH.md)):
@@ -207,36 +282,15 @@ the SQL layer (see [`HYBRID_SEARCH.md`](HYBRID_SEARCH.md)):
 pgvector has none of these built in (you'd hand-roll RRF and MaxSim in
 SQL/app code), so this is a net gain on migration, not a gap.
 
-## 11. Indexing via expression indexes (pgvector columns, halfvec, sparsevec)
+## 10. Expression indexes on our `halfvec` and `sparsevec`
 
-`pg_turbovec`'s index AM natively indexes `turbovec.vector`. To index an
-existing **pgvector** `vector` column in place — no second column, no table
-rewrite, pgvector's own indexes untouched — index the cast expression and
-query with the same expression:
-
-```sql
-SET search_path = public, turbovec;   -- so <=> resolves for turbovec.vector
-CREATE INDEX CONCURRENTLY docs_emb_tv_idx ON docs
-    USING turbovec ((embedding::real[]::turbovec.vector) vec_cosine_ops)
-    WITH (bit_width = 4);
-
-SELECT id FROM docs
-ORDER BY embedding::real[]::turbovec.vector <=> $1::real[]::turbovec.vector
-LIMIT 10;
-```
-
-Verified with pgvector 0.8.2 on PG 16: the plan is an `Index Scan` on the
-expression index, recall@10 matched a native `turbovec.vector` column on the
-same data, and `INSERT`s keep the index in sync. Each candidate the executor
-rechecks evaluates the cast (O(dim)), and each write pays it once; time it on
-your data. Without `turbovec` on `search_path`, write `OPERATOR(turbovec.<=>)`
-in the query and `turbovec.vec_cosine_ops` in `CREATE INDEX`.
-
-The same works for our own `halfvec` or `sparsevec` columns without converting
-the column itself:
+Our own `halfvec` and `sparsevec` columns are indexed through a cast to
+`turbovec.vector`, written the same way in the query (for pgvector's `halfvec`,
+see § 2):
 
 ```sql
 -- halfvec column, cosine-distance ANN:
+SET search_path = turbovec, public;
 CREATE INDEX docs_emb_idx ON docs
     USING turbovec ((embedding::vector) vec_cosine_ops);
 
@@ -257,7 +311,7 @@ Cost trade-offs:
   scales with `dim` rather than `nnz`. Skip if your sparsevecs
   are e.g. 30 000-dim with a handful of non-zeros.
 
-## 12. Indexed L2 / L1 distance queries
+## 11. Indexed L2 / L1 distance queries
 
 The TurboQuant kernel ranks by inner product; we expose
 `vec_l2_ops` and `vec_l1_ops` opclasses that drive the same kernel
@@ -271,8 +325,13 @@ CREATE INDEX docs_emb_l2_idx ON docs
 SELECT id FROM docs ORDER BY embedding <-> $1 LIMIT 10;
 ```
 
-For unit-norm vectors (the default insert mode under
-`turbovec.normalize_on_insert = on`), L2 ranking is mathematically
-equivalent to inner-product ranking, so candidate-set quality
-matches cosine. For L1 the candidate-set quality is approximate
-but the executor's recheck makes the *returned* order exact.
+The index stores each vector scaled to length 1, so it finds candidates by angle
+alone.  The executor then computes the exact distance of each candidate, so the
+order of the returned rows is exact, but a row that is not a candidate is missed.
+
+- **All vectors of about the same length** (most embedding models): L2, inner
+  product, and cosine find the same rows.
+- **Lengths that vary**: L2 may lose recall, and inner product loses it quickly,
+  because a long vector at a wider angle can have the larger product.  See the
+  table in § 2.
+- **L1**: the candidates are approximate in any case.

@@ -1,0 +1,13 @@
+sigma=0 p1..p99 length 1.00..1.00 l2: turbovec 1.000, turbovec search_k=400 1.000, turbovec normalize=off 1.000, turbovec normalize=off search_k=400 1.000, hnsw 0.900
+sigma=0 p1..p99 length 1.00..1.00 ip: turbovec 1.000, turbovec search_k=400 1.000, turbovec normalize=off 1.000, turbovec normalize=off search_k=400 1.000, hnsw 0.928
+sigma=0.05 p1..p99 length 0.89..1.12 l2: turbovec 1.000, turbovec search_k=400 1.000, turbovec normalize=off 0.902, turbovec normalize=off search_k=400 0.961, hnsw 0.940
+sigma=0.05 p1..p99 length 0.89..1.12 ip: turbovec 0.984, turbovec search_k=400 0.998, turbovec normalize=off 1.000, turbovec normalize=off search_k=400 1.000, hnsw 0.957
+sigma=0.1 p1..p99 length 0.79..1.26 l2: turbovec 1.000, turbovec search_k=400 1.000, turbovec normalize=off 0.390, turbovec normalize=off search_k=400 0.519, hnsw 0.960
+sigma=0.1 p1..p99 length 0.79..1.26 ip: turbovec 0.785, turbovec search_k=400 0.863, turbovec normalize=off 1.000, turbovec normalize=off search_k=400 1.000, hnsw 0.964
+sigma=0.2 p1..p99 length 0.63..1.59 l2: turbovec 1.000, turbovec search_k=400 1.000, turbovec normalize=off 0.020, turbovec normalize=off search_k=400 0.050, hnsw 0.957
+sigma=0.2 p1..p99 length 0.63..1.59 ip: turbovec 0.383, turbovec search_k=400 0.474, turbovec normalize=off 1.000, turbovec normalize=off search_k=400 1.000, hnsw 0.988
+sigma=0.5 p1..p99 length 0.31..3.19 l2: turbovec 1.000, turbovec search_k=400 1.000, turbovec normalize=off 0.000, turbovec normalize=off search_k=400 0.000, hnsw 0.931
+sigma=0.5 p1..p99 length 0.31..3.19 ip: turbovec 0.058, turbovec search_k=400 0.083, turbovec normalize=off 1.000, turbovec normalize=off search_k=400 1.000, hnsw 0.994
+sigma=1.0 p1..p99 length 0.10..10.17 l2: turbovec 1.000, turbovec search_k=400 1.000, turbovec normalize=off 0.000, turbovec normalize=off search_k=400 0.000, hnsw 0.930
+sigma=1.0 p1..p99 length 0.10..10.17 ip: turbovec 0.012, turbovec search_k=400 0.020, turbovec normalize=off 1.000, turbovec normalize=off search_k=400 1.000, hnsw 1.000
+NORMS_DONE

@@ -532,9 +532,8 @@ prism wins decisively at 10M and under concurrency.**
    Phase S2.
 4. **Cold first-query.** 250–500 ms to build the per-backend cache vs prism's
    ~40–100 ms amcache — bad for poolerless/short-lived connections. Fix: S2.
-5. **Adoption friction.** prism indexes an existing pgvector `vector` column
-   in place; we need a `turbovec.vector` column copy or an expression index
-   (+~40% query latency). Tracked in the migration docs.
+5. ~~**Adoption friction.** prism indexes an existing pgvector `vector` column
+   in place.~~ Fixed in 2.20.0: so do we, after `turbovec.enable_pgvector()`.
 6. **Build WAL.** We write ~2× index size in WAL (per-page `GenericXLog`
    full-page images, `src/index/relfile.rs`); prism ~1×. Fix: Phase S5.
 
@@ -638,9 +637,8 @@ is allocated. Two process lessons, both earned the hard way:
   doesn't fit Hamming-space ANN; if we want indexed bitvec we'd
   need a separate kernel (LSH or multi-index hashing). Out of
   scope for the 1.0 line.
-- **Phase BC** - binary-compatible varlena layout for `vector` so
-  casts to/from `pgvector.vector` are zero-copy. See
-  .
+- ~~**Phase BC** - binary-compatible varlena layout for `vector`.~~ Not
+  planned.  Indexes on pgvector's own columns (2.20.0) serve its purpose.
 - ~~**Phase Z1** - make ordinary (TurboQuant) IVF insert degradation
   *reportable*.~~ ✓ done. `lists` preserved + `ivf_degraded` stamped on
   the degrading flush, so `turbovec.index_is_degraded()` and the

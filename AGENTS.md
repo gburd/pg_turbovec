@@ -133,7 +133,7 @@ backward-compatibly (a v4 binary reads v3 indexes as flat, no
 REINDEX). Future majors should attempt to remain online-upgradable
 from the 1.x line unless the cost of doing so is prohibitive.
 
-### Current (as of v2.19.0, 2026-12-31)
+### Current (as of v2.20.0, 2026-12-31)
 
 `docs/UPGRADING.md` holds the authoritative, per-release migration matrix —
 it is updated every release and drift-check enforces that. The summary:
@@ -154,17 +154,23 @@ it is updated every release and drift-check enforces that. The summary:
 | 2.17.1      | 2.17.2 | `ALTER EXTENSION`; REINDEX only indexes already damaged (list in `docs/UPGRADING.md`). **PATCH:** IVF rows on reused TIDs, 1-bit writes dropping other indexes' rows, PREPARE TRANSACTION, `bit_width` changes, interrupted commits, standby reads, `search_path` hijack. |
 | 2.17.2      | 2.18.0 | `ALTER EXTENSION` only, no REINDEX. **MINOR:** graph kind removed (old graph indexes are scanned as flat), queries without ORDER BY no longer come back empty with `enable_seqscan = off`, 3 GUCs gone. |
 | 2.18.0      | 2.19.0 | `ALTER EXTENSION` only, no REINDEX, **new library first** (restart if preloaded): the handler's C symbol is new, so an old library errors instead of misreading a range key as `=`. **MINOR:** ranges, arrays and timestamps on the filter column; top-k heap in turbovec (carry #9); failed scans free their state. |
+| 2.19.0      | 2.20.0 | `ALTER EXTENSION` only, no REINDEX. **MINOR:** `turbovec.enable_pgvector()` creates opclasses for pgvector's own `vector` columns; an `ORDER BY` on a NULL query returns rows instead of an error; the planner sees the scan's cost as startup cost. |
 
 One exception worth knowing: a **`bit_width = 1`** index created before
 v2.7.0 that took inserts after a VACUUM should be `REINDEX`ed — v2.7.0 fixed
 a tombstone-resurrection bug in the BQ insert path. 2/3/4-bit was never
 affected.
 
-### Where the project actually is (v2.19.0)
+### Where the project actually is (v2.20.0)
 
 Per-release detail lives in `CHANGELOG.md`; this section is only what an
 agent needs to orient. Do not add release blurbs here — they go stale and
 CHANGELOG is authoritative.
+
+**pgvector columns (v2.20.0).** `turbovec.enable_pgvector()` creates `vector_*_ops` over pgvector's
+type.  They must NOT become extension members (`src/pgvector.rs` says why).  `Vector::from_index_datum`
+tells the two layouts apart by their bytes, so a new on-disk layout for `turbovec.vector` must stay
+distinguishable from pgvector's.  E2e case 22 needs pgvector installed (0.8.7 is the last for PG 13 and 14).
 
 **Filter column (v2.17.0).** `CREATE INDEX ... USING turbovec (emb opclass, col)` -- the second
 key column is NEVER stored; `src/index/filter.rs` resolves `col = v` through a btree on `col` under
@@ -533,7 +539,7 @@ Every tagged release must:
 1. Have an entry in `CHANGELOG.md` with the date and a Migration
    section describing the upgrade action.
 2. Have a corresponding migration file in `migrations/`, even if empty.
-3. Pass `cargo pgrx test pg16` cleanly (current count: 503 passed, 3 ignored,
+3. Pass `cargo pgrx test pg16` cleanly (current count: 506 passed, 3 ignored,
    the same on 13, 16 and 19).
 4. Pass `bash scripts/drift-check.sh`.
 5. Be tagged AND pushed to BOTH `origin` (Codeberg) and `github`

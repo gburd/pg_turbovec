@@ -1,0 +1,91 @@
++ B=/usr/lib/postgresql/18/bin
++ . /home/ubuntu/.cargo/env
+++ case ":${PATH}:" in
+++ export PATH=/home/ubuntu/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
+++ PATH=/home/ubuntu/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
++ P='psql -h /tmp -p 5518 postgres -XAt'
+++ /usr/lib/postgresql/18/bin/pg_config --pkglibdir
++ L=/usr/lib/postgresql/18/lib
++ cd /home/ubuntu/tv220
++ /usr/lib/postgresql/18/bin/pg_ctl -D /data/pg18 -w stop -m fast
+waiting for server to shut down........ done
+server stopped
++ cargo pgrx install --release --pg-config /usr/lib/postgresql/18/bin/pg_config --no-default-features --features pg18
++ cp /usr/lib/postgresql/18/lib/pg_turbovec.so /home/ubuntu/so/2.20.0.so
++ /usr/lib/postgresql/18/bin/pg_ctl -D /data/pg18 -l /data/pg.log -w start
+waiting for server to start.... done
+server started
++ psql -h /tmp -p 5518 postgres -XAt -c 'ALTER EXTENSION pg_turbovec UPDATE' -c 'SELECT turbovec.enable_pgvector()' -c 'SELECT extversion FROM pg_extension WHERE extname='\''pg_turbovec'\'''
+ALTER EXTENSION
+
+2.20.0
++ R='/data/venv/bin/python /home/ubuntu/recall.py'
++ psql -h /tmp -p 5518 postgres -XAt -c 'SET maintenance_work_mem='\''16GB'\''' -c 'CREATE INDEX both_tv ON items USING turbovec (embedding vector_cosine_ops)'
+SET
+NOTICE:  turbovec: built a FLAT index over 1000000 rows
+HINT:  A flat scan reads every row's code.  To read only the nearest cells, rebuild WITH (lists = N), N ~ sqrt(row count).  Flat is often faster and more accurate at this scale; see "Choosing lists" in the README before switching.
+CREATE INDEX
++ for sk in 32
++ psql -h /tmp -p 5518 postgres -XAt -c 'EXPLAIN SELECT id FROM items ORDER BY embedding <=> (SELECT v FROM q WHERE qid=1) LIMIT 10' -c 'SET enable_seqscan=on'
+Limit  (cost=455.07..466.26 rows=10 width=16)
+  InitPlan 1
+    ->  Index Scan using q_pkey on q  (cost=0.27..2.49 rows=1 width=18)
+          Index Cond: (qid = 1)
+  ->  Index Scan using items_hnsw on items  (cost=452.58..1119779.94 rows=999997 width=16)
+        Order By: (embedding <=> (InitPlan 1).col1)
+SET
++ psql -h /tmp -p 5518 postgres -XAt -c 'DROP INDEX both_tv' -c 'ALTER TABLE items RENAME TO items_x' -c 'DROP INDEX items_hnsw' -c 'ALTER TABLE items_x RENAME TO items'
+DROP INDEX
+ALTER TABLE
+DROP INDEX
+ALTER TABLE
++ for i in 1 2
++ /data/venv/bin/python /home/ubuntu/recall.py items embedding '' direct-2.20 cosine=vector_cosine_ops l2=vector_l2_ops ip=vector_ip_ops
+direct-2.20 cosine build=6s search_k=32 recall@10=1.0000 p50=9.51ms
+direct-2.20 cosine build=6s search_k=100 recall@10=1.0000 p50=11.62ms
+direct-2.20 cosine build=6s search_k=400 recall@10=1.0000 p50=11.54ms
+['Limit  (cost=1270.93..1276.56 rows=10 width=16)', '  ->  Index Scan using rx on items  (cost=1270.93..563788.49 rows=999997 width=16)']
+direct-2.20 l2 build=5s search_k=32 recall@10=1.0000 p50=9.14ms
+direct-2.20 l2 build=5s search_k=100 recall@10=1.0000 p50=11.35ms
+direct-2.20 l2 build=5s search_k=400 recall@10=1.0000 p50=11.35ms
+['Limit  (cost=1270.93..1276.56 rows=10 width=16)', '  ->  Index Scan using rx on items  (cost=1270.93..563788.49 rows=999997 width=16)']
+direct-2.20 ip build=5s search_k=32 recall@10=0.9945 p50=8.92ms
+direct-2.20 ip build=5s search_k=100 recall@10=0.9980 p50=10.98ms
+direct-2.20 ip build=5s search_k=400 recall@10=0.9980 p50=10.97ms
+['Limit  (cost=1270.93..1276.56 rows=10 width=16)', '  ->  Index Scan using rx on items  (cost=1270.93..563788.49 rows=999997 width=16)']
++ /data/venv/bin/python /home/ubuntu/recall.py items '(embedding::real[]::turbovec.vector)' '::real[]::turbovec.vector' expr-2.20 cosine=vec_cosine_ops
+expr-2.20 cosine build=32s search_k=32 recall@10=1.0000 p50=35.80ms
+expr-2.20 cosine build=32s search_k=100 recall@10=1.0000 p50=64.03ms
+expr-2.20 cosine build=32s search_k=400 recall@10=1.0000 p50=64.06ms
+['Limit  (cost=1270.93..1276.61 rows=10 width=16)', '  ->  Index Scan using rx on items  (cost=1270.93..568788.48 rows=999997 width=16)']
++ /data/venv/bin/python /home/ubuntu/recall.py items_tv embedding '::real[]::turbovec.vector' native-2.20 cosine=vec_cosine_ops
+native-2.20 cosine build=8s search_k=32 recall@10=1.0000 p50=23.73ms
+native-2.20 cosine build=8s search_k=100 recall@10=1.0000 p50=39.84ms
+native-2.20 cosine build=8s search_k=400 recall@10=1.0000 p50=39.89ms
+['Limit  (cost=1270.93..1276.56 rows=10 width=16)', '  ->  Index Scan using rx on items_tv  (cost=1270.93..563770.93 rows=1000000 width=16)']
++ for i in 1 2
++ /data/venv/bin/python /home/ubuntu/recall.py items embedding '' direct-2.20 cosine=vector_cosine_ops l2=vector_l2_ops ip=vector_ip_ops
+direct-2.20 cosine build=6s search_k=32 recall@10=1.0000 p50=9.23ms
+direct-2.20 cosine build=6s search_k=100 recall@10=1.0000 p50=11.53ms
+direct-2.20 cosine build=6s search_k=400 recall@10=1.0000 p50=11.55ms
+['Limit  (cost=1270.93..1276.56 rows=10 width=16)', '  ->  Index Scan using rx on items  (cost=1270.93..563788.49 rows=999997 width=16)']
+direct-2.20 l2 build=5s search_k=32 recall@10=1.0000 p50=9.42ms
+direct-2.20 l2 build=5s search_k=100 recall@10=1.0000 p50=11.59ms
+direct-2.20 l2 build=5s search_k=400 recall@10=1.0000 p50=11.66ms
+['Limit  (cost=1270.93..1276.56 rows=10 width=16)', '  ->  Index Scan using rx on items  (cost=1270.93..563788.49 rows=999997 width=16)']
+direct-2.20 ip build=5s search_k=32 recall@10=0.9945 p50=9.39ms
+direct-2.20 ip build=5s search_k=100 recall@10=0.9980 p50=11.54ms
+direct-2.20 ip build=5s search_k=400 recall@10=0.9980 p50=11.54ms
+['Limit  (cost=1270.93..1276.56 rows=10 width=16)', '  ->  Index Scan using rx on items  (cost=1270.93..563788.49 rows=999997 width=16)']
++ /data/venv/bin/python /home/ubuntu/recall.py items '(embedding::real[]::turbovec.vector)' '::real[]::turbovec.vector' expr-2.20 cosine=vec_cosine_ops
+expr-2.20 cosine build=32s search_k=32 recall@10=1.0000 p50=36.08ms
+expr-2.20 cosine build=32s search_k=100 recall@10=1.0000 p50=64.72ms
+expr-2.20 cosine build=32s search_k=400 recall@10=1.0000 p50=64.37ms
+['Limit  (cost=1270.93..1276.61 rows=10 width=16)', '  ->  Index Scan using rx on items  (cost=1270.93..568788.48 rows=999997 width=16)']
++ /data/venv/bin/python /home/ubuntu/recall.py items_tv embedding '::real[]::turbovec.vector' native-2.20 cosine=vec_cosine_ops
+native-2.20 cosine build=8s search_k=32 recall@10=1.0000 p50=23.69ms
+native-2.20 cosine build=8s search_k=100 recall@10=1.0000 p50=39.80ms
+native-2.20 cosine build=8s search_k=400 recall@10=1.0000 p50=39.78ms
+['Limit  (cost=1270.93..1276.56 rows=10 width=16)', '  ->  Index Scan using rx on items_tv  (cost=1270.93..563770.93 rows=1000000 width=16)']
++ echo AB_DONE
+AB_DONE

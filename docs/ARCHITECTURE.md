@@ -117,7 +117,15 @@ Pgvector users have years of `vector(1536)` columns and tooling.
 Pretending to be a drop-in replacement would create silent semantic
 drift, and TurboQuant's assumption that vectors are unit-normalised
 would make some queries silently wrong. Better to let users opt in
-explicitly: `ALTER TABLE … ADD COLUMN embedding turbovec.vector`.
+explicitly, per index: `CREATE INDEX … USING turbovec (embedding
+vector_cosine_ops)` works on pgvector's own column type.
+
+`turbovec.enable_pgvector()` (`src/pgvector.rs`) creates the operator classes for
+it on request, because pgvector may be installed later or not at all.  They are
+deliberately not members of this extension: `pg_dump` leaves members out, and a
+restore creates `pg_turbovec` before `vector`, so they would be missing.  The
+build, insert, and scan paths tell the two binary layouts apart by their first
+bytes (`Vector::from_index_datum`).
 
 ---
 

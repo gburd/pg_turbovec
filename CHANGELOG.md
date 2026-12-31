@@ -4,6 +4,51 @@ All notable changes to `pg_turbovec` are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.20.0] — 2026-12-31
+
+MINOR: **a turbovec index can be built on a column of pgvector's own `vector`
+type**, with the column and the queries unchanged (issue #4).  No wire-format
+change (`MetaPageData::version` stays **8**), no scoring change, no REINDEX.
+
+### Added
+
+- **`turbovec.enable_pgvector()`** creates operator classes for pgvector's
+  `vector`: `vector_cosine_ops`, `vector_ip_ops`, `vector_l2_ops`, and
+  `vector_l1_ops`.  Run it once per database, as superuser, after
+  `CREATE EXTENSION vector`.  Then `CREATE INDEX ... USING turbovec (embedding
+  vector_cosine_ops)` works next to pgvector's own indexes.  On 1M x 768-d
+  vectors a query took 9.4 ms, against 35.9 ms with the expression index that
+  was needed before, and the index was built in 6 s instead of 32 s.  See
+  [the guide](docs/MIGRATING_FROM_PGVECTOR.md#2-index-a-pgvector-column).
+
+### Changed
+
+- **The planner now knows that a turbovec scan does its work before it returns
+  the first row.**  It used to assume that a small `LIMIT` saves most of that
+  work, so it took a flat index over faster plans.  Some queries may
+  change plans.
+
+### Fixed
+
+- **`ORDER BY embedding <=> NULL` returned an error** when the planner chose a
+  turbovec index.  It now returns rows, in no particular order, as it does
+  without the index.
+- **An `INSERT` or `UPDATE` of many rows kept a copy of every vector stored out
+  of line until the statement ended**: 160 MB for 20,000 rows of 1536
+  dimensions.
+
+### Documentation
+
+- The guide now says that inner-product search loses recall when the lengths of
+  the vectors vary, and how much.  This is not new.
+
+### Migration
+
+`ALTER EXTENSION pg_turbovec UPDATE TO '2.20.0';` after installing the library.
+Reconnect pooled sessions; restart a server that preloads the library.  No
+REINDEX.  An older library cannot read an index on a pgvector column and raises
+an error, so drop such indexes before a downgrade.
+
 ## [2.19.0] — 2026-12-31
 
 MINOR: **ranges and `IN` lists on the filter column now narrow the vector

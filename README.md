@@ -26,6 +26,8 @@ vectors stay in the table for reranking. Supports:
 - multivector & dense+sparse hybrid — ColBERT-style MaxSim re-rank
   (`max_sim`) + reciprocal rank fusion (`rrf_score`) + named-vector
   schema pattern ([guide](docs/HYBRID_SEARCH.md))
+- indexes on **pgvector's own `vector` columns**, with your queries unchanged
+  ([guide](#migrating-from-pgvector))
 - pgvector-compatible function names (`to_vector`, `array_to_vector`,
   `subvector`, `vector_dims`, `vector_norm`, `inner_product`,
   `l2_distance`, `cosine_distance`, `l1_distance`)
@@ -208,9 +210,7 @@ per-query data, and configs:
 > threads/query, prism uses 1 — every latency in the full report carries
 > CPU-ms/query and QPS/core. A pg_turbovec IVF index degrades to a flat scan
 > once inserts exceed `ivf_max_delta_pct` (observable via
-> `index_is_degraded()`); adopting from a pgvector `vector` column needs a
-> column copy or an expression index (+~40% query latency), where prism
-> indexes the pgvector column in place. **These are single-client
+> `index_is_degraded()`). **These are single-client
 > warm-p50 numbers on a collapsed single-host topology; our target workload
 > is thousands of pooled clients at TB–PB scale, and the pooled-concurrency
 > frontier is where we are investing next (see
@@ -949,38 +949,32 @@ SET turbovec.cache_size_mb = 0;
 `pg_turbovec` and `pgvector` coexist cleanly - different schema, type
 name, and operator-dispatch table. See
 [`docs/MIGRATING_FROM_PGVECTOR.md`](docs/MIGRATING_FROM_PGVECTOR.md)
-for the full cookbook. TL;DR:
+for the full cookbook.
+
+**You can keep your pgvector columns.**  A turbovec index can be built on a
+column of pgvector's own `vector` type (since v2.20.0):
 
 ```sql
-ALTER TABLE docs ADD COLUMN embedding_tv turbovec.vector;
-
-UPDATE docs SET embedding_tv = embedding::real[]::turbovec.vector;
+SELECT turbovec.enable_pgvector();   -- once per database, as superuser
 
 CREATE INDEX CONCURRENTLY docs_emb_tv_idx
-    ON docs USING turbovec (embedding_tv vec_cosine_ops)
+    ON docs USING turbovec (embedding vector_cosine_ops)
     WITH (bit_width = 4);
+
+SELECT id FROM docs ORDER BY embedding <=> $1 LIMIT 10;   -- unchanged
 ```
 
-To index an existing pgvector column **without adding a column**, build the
-index on the cast expression and query with the same expression (verified with
-pgvector 0.8.2; each rechecked candidate pays the cast, so time it on your
-data):
+The column, the queries, and pgvector's own indexes stay as they are.  The
+operator classes have pgvector's names: `vector_cosine_ops`, `vector_ip_ops`,
+`vector_l2_ops`, and `vector_l1_ops`.  If the column has a pgvector index too,
+the planner chooses between them by estimated cost.  Inner product needs vectors
+of about equal length
+([details](docs/MIGRATING_FROM_PGVECTOR.md#2-index-a-pgvector-column)).
 
-```sql
-SET search_path = public, turbovec;
-CREATE INDEX CONCURRENTLY docs_emb_tv_idx ON docs
-    USING turbovec ((embedding::real[]::turbovec.vector) vec_cosine_ops)
-    WITH (bit_width = 4);
-SELECT id FROM docs
-ORDER BY embedding::real[]::turbovec.vector <=> $1::real[]::turbovec.vector
-LIMIT 10;
-```
-
-There is no binary-compatible (zero-copy) cast to or from pgvector's
-`vector`, and none is scheduled: our planned on-disk format
-(`docs/design/RAW_VECTOR_VARLENA.md`) deliberately does not share pgvector's
-byte layout, so an older binary can never silently misread one as the other.
-The `real[]` (or `text`) bridge is the supported interop path.
+A `turbovec.vector` column is needed only for this extension's own functions,
+such as `turbovec.knn()`.  Convert with
+`embedding::real[]::turbovec.vector`.  The two types have different binary
+layouts, so there is no direct cast between them.
 
 ## Reference
 
@@ -1103,16 +1097,8 @@ functions.
 
 **What's not in 1.0?**
 
-The two items most likely to be
-asked about:
+The item most likely to be asked about:
 
-- **Binary-compatible varlena layout for `vector`.** We use a
-  CBOR-derived varlena rather than pgvector's
-  `[vl_len_, dim, unused, f32[dim]]` byte layout. The cross-extension
-  migration via `::real[]::vector` is one-shot and finishes in
-  seconds on a million rows; the 16× quantization savings dominate
-  the per-row layout overhead, so binary-compat is a nice-to-have,
-  not a 1.0 blocker.
 - **Indexed Hamming / Jaccard ANN on `bitvec`.** The TurboQuant
   kernel is a scalar quantizer for dense `f32` vectors; it doesn't
   fit Hamming-space ANN. And the workload that motivates

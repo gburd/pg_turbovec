@@ -1,0 +1,4 @@
+expr-2.19 cosine build=32s search_k=32 recall@10=1.0000 p50=35.91ms
+expr-2.19 cosine build=32s search_k=100 recall@10=1.0000 p50=64.17ms
+expr-2.19 cosine build=32s search_k=400 recall@10=1.0000 p50=64.22ms
+['Limit  (cost=20.93..26.62 rows=10 width=16)', '  ->  Index Scan using rx on items  (cost=20.93..568788.48 rows=999997 width=16)']

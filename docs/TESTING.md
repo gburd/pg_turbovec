@@ -58,6 +58,9 @@ wrong IVF cell, or encoded with the wrong bit width, passes it, and a search of
 every cell can still find the row.  Compare with a freshly built index at the
 DEFAULT settings, as case 12 does.
 
+Case 22 needs pgvector in the same PostgreSQL installation (0.8.7 is the last
+version for PostgreSQL 13 and 14).
+
 Add a case to `tests/e2e/` whenever a fix depends on commit, a second
 session, or a restart.
 

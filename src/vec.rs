@@ -1,11 +1,7 @@
 //! The `vector` SQL type — variable-dimension `f32` vector.
 //!
-//! Phase 1 representation: pgrx `PostgresType` with serde-derived
-//! varlena (CBOR) encoding. This is *not* binary-compatible with
-//! pgvector's `vector` type — Phase 2 swaps in a hand-rolled varlena
-//! layout (`vl_len_ + i16 dim + i16 reserved + f32[dim]`) that *is*
-//! byte-compatible with pgvector, at which point the textual API
-//! stays the same and disk format upgrades via dump/restore.
+//! Stored as a CBOR-encoded varlena, which is not pgvector's layout.  The index
+//! reads pgvector's own `vector` columns too ([`Vector::from_index_datum`]).
 //!
 //! Text representation: `'[1, 2, 3]'` — a bracketed comma-separated
 //! list of finite IEEE-754 single-precision floats. Whitespace is
@@ -69,6 +65,31 @@ impl Vector {
         &self.data
     }
 
+    /// Decode the value of an indexed column or of an `ORDER BY` operand,
+    /// which is either ours or pgvector's `vector` (see `enable_pgvector()`).
+    ///
+    /// No value of ours can be taken for pgvector's: ours starts with the CBOR
+    /// for "map of one entry, text key", which read as pgvector's leading
+    /// dimension count is out of range.
+    ///
+    /// # Safety
+    /// `datum` is a non-NULL value of one of the two types.
+    pub(crate) unsafe fn from_index_datum(datum: pg_sys::Datum) -> Self {
+        let stored = datum.cast_mut_ptr();
+        let value = pg_sys::pg_detoast_datum_packed(stored);
+        let vector = match parse_pgvector(pgrx::varlena::varlena_to_byte_slice(value)) {
+            Some(data) => Self { data },
+            None => pgrx::FromDatum::from_datum(pg_sys::Datum::from(value), false)
+                .expect("the value is not NULL"),
+        };
+        // An INSERT calls this in a memory context that lives as long as the
+        // statement.
+        if value != stored {
+            pg_sys::pfree(value.cast());
+        }
+        vector
+    }
+
     /// Assert that `self` and `other` have the same dimensionality;
     /// raise a Postgres ERROR otherwise.
     #[inline]
@@ -110,6 +131,22 @@ impl InOutFuncs for Vector {
         }
         buffer.push(']');
     }
+}
+
+/// The elements of a pgvector `vector`, given its bytes after the varlena
+/// header: `int16 dim`, `int16 unused` (zero), `float4[dim]`.
+fn parse_pgvector(bytes: &[u8]) -> Option<::std::vec::Vec<f32>> {
+    let (header, elements) = bytes.split_at_checked(4)?;
+    let dim = usize::try_from(i16::from_ne_bytes([header[0], header[1]])).ok()?;
+    if !(1..=MAX_DIM).contains(&dim) || header[2..] != [0, 0] || elements.len() != dim * 4 {
+        return None;
+    }
+    Some(
+        elements
+            .chunks_exact(4)
+            .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+    )
 }
 
 /// The start of rejected input, for its error message: input can be up to 1 GB
@@ -185,6 +222,22 @@ mod tests {
         }
     }
 
+    /// Whatever its dimension, a value of ours is not taken for pgvector's.
+    #[pg_test]
+    fn our_layout_is_not_taken_for_pgvector() {
+        for dim in [1, 8, 1536, MAX_DIM] {
+            let ours = Vector {
+                data: vec![0.5; dim],
+            };
+            let datum = pgrx::IntoDatum::into_datum(ours.clone()).unwrap();
+            unsafe {
+                let bytes = pgrx::varlena::varlena_to_byte_slice(datum.cast_mut_ptr());
+                assert_eq!(parse_pgvector(bytes), None, "dim {dim}");
+                assert_eq!(Vector::from_index_datum(datum), ours, "dim {dim}");
+            }
+        }
+    }
+
     /// The message of the ERROR that evaluating `expr` raises.
     fn error_of(expr: &str) -> String {
         Spi::run(&format!(
@@ -227,6 +280,29 @@ mod tests {
         assert_eq!(parse_vec(&format!("[{ones}]")).unwrap().len(), MAX_DIM);
         let err = parse_vec(&format!("[{ones},1,garbage]")).unwrap_err();
         assert!(err.contains("more than 16000 dimensions"), "{err}");
+    }
+
+    #[test]
+    fn parse_pgvector_checks_the_whole_layout() {
+        let pgvector = |dim: i16, unused: i16, data: &[f32]| {
+            let mut b = [dim.to_ne_bytes(), unused.to_ne_bytes()].concat();
+            data.iter().for_each(|x| b.extend(x.to_ne_bytes()));
+            b
+        };
+        assert_eq!(
+            parse_pgvector(&pgvector(2, 0, &[1.5, -2.0])),
+            Some(vec![1.5, -2.0])
+        );
+        for bad in [
+            pgvector(0, 0, &[]),
+            pgvector(-1, 0, &[1.0]),
+            pgvector(2, 0, &[1.0]),
+            pgvector(1, 7, &[1.0]),
+            pgvector(16_001, 0, &vec![0.0; 16_001]),
+            vec![1, 0],
+        ] {
+            assert_eq!(parse_pgvector(&bad), None);
+        }
     }
 
     #[test]

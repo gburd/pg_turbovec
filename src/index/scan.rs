@@ -166,7 +166,7 @@ unsafe fn warn_index_degraded(rel: pg_sys::Relation, indexrelid: pg_sys::Oid) {
 #[derive(Default)]
 pub(crate) struct ScanOpaque {
     /// Cached query vector - set by `amrescan`, consumed by the
-    /// first `amgettuple`.
+    /// first `amgettuple`.  Empty when the query is NULL.
     query: Vec<f32>,
     /// Search results, populated lazily on first `amgettuple`.
     /// Each entry is a u64 in pgrx's canonical CTID encoding.
@@ -421,20 +421,15 @@ pub(crate) unsafe extern "C-unwind" fn amrescan(
     let order = orderbys.add(0);
     let datum = (*order).sk_argument;
     let isnull = ((*order).sk_flags as u32) & pg_sys::SK_ISNULL != 0;
-    if isnull {
-        error!("turbovec: ORDER BY query datum is NULL");
-    }
-
-    let query: Vector = match pgrx::FromDatum::from_datum(datum, false) {
-        Some(v) => v,
-        None => error!("turbovec: ORDER BY datum did not decode to vector"),
-    };
-
-    let normalise = guc::NORMALIZE_ON_INSERT.get();
-    let query = if normalise {
-        kernels::normalise_to_vec(query.as_slice())
+    let query = if isnull {
+        Vec::new()
     } else {
-        query.as_slice().to_vec()
+        let query = Vector::from_index_datum(datum);
+        if guc::NORMALIZE_ON_INSERT.get() {
+            kernels::normalise_to_vec(query.as_slice())
+        } else {
+            query.data
+        }
     };
     *opaque = ScanOpaque {
         query,
@@ -497,6 +492,16 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
 
         let dim = dim_u32 as usize;
         let n_in_index = n_vectors_u64 as usize;
+
+        // Every distance to a NULL query is NULL, so any rows will do.
+        if (*opaque).query.is_empty() {
+            let dim = if n_in_index > 0 {
+                dim
+            } else {
+                cache::am_find_dirty_by_rel(indexrelid).map_or(0, |(k, ..)| k.dim as usize)
+            };
+            (*opaque).query = vec![1.0; dim];
+        }
 
         // Deferred-commit fallback: an aminsert in the same xact
         // mutated the in-memory cache but the relfile meta page

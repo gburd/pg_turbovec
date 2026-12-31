@@ -181,6 +181,10 @@ shared library registers them, so preload `pg_turbovec`
 own different types (`turbovec.vector` vs `public.vector`) and
 their distance operators dispatch by operand type — no collisions.
 
+A turbovec index can be built on a pgvector column directly, after
+`SELECT turbovec.enable_pgvector();`.  See
+[`MIGRATING_FROM_PGVECTOR.md`](MIGRATING_FROM_PGVECTOR.md#2-index-a-pgvector-column).
+
 To migrate from a `pgvector.vector` column to `turbovec.vector`:
 
 ```sql

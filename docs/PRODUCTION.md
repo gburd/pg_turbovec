@@ -119,6 +119,12 @@ Operator class name maps to distance:
 
 Cosine is the most common for embedding search.
 
+For a column of pgvector's `vector` type the names are `vector_l2_ops`,
+`vector_cosine_ops`, `vector_ip_ops`, and `vector_l1_ops`, after
+`SELECT turbovec.enable_pgvector();`.  With either type, inner product finds the
+right rows only if the vectors have about the same length
+([guide](MIGRATING_FROM_PGVECTOR.md#2-index-a-pgvector-column)).
+
 ### Grants for application roles
 
 A role that does not own the extension needs USAGE on its schema, for the

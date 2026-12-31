@@ -1,0 +1,28 @@
+SET
+NOTICE:  index "dl" does not exist, skipping
+DROP INDEX
+CREATE INDEX
+SET SET SET SET INSERT 0 50 400 round 1 ooc=on rc=0
+SET SET SET SET INSERT 0 50 400 round 1 ooc=off rc=0
+SET SET SET SET INSERT 0 50 400 round 2 ooc=on rc=0
+SET SET SET SET INSERT 0 50 400 round 2 ooc=off rc=0
+SET SET SET SET INSERT 0 50 400 round 3 ooc=on rc=0
+SET SET SET SET INSERT 0 50 400 round 3 ooc=off rc=0
+SET SET SET SET INSERT 0 50 400 round 4 ooc=on rc=0
+SET SET SET SET INSERT 0 50 400 round 4 ooc=off rc=0
+SET SET SET SET INSERT 0 50 400 round 5 ooc=on rc=0
+SET SET SET SET INSERT 0 50 400 round 5 ooc=off rc=0
+SET SET SET SET INSERT 0 50 400 round 6 ooc=on rc=0
+SET SET SET SET INSERT 0 50 400 round 6 ooc=off rc=0
+SET SET SET SET INSERT 0 50 400 round 7 ooc=on rc=0
+SET SET SET SET INSERT 0 50 400 round 7 ooc=off rc=0
+SET SET SET SET INSERT 0 50 400 round 8 ooc=on rc=0
+SET SET SET SET INSERT 0 50 400 round 8 ooc=off rc=0
+SET SET SET SET INSERT 0 50 400 round 9 ooc=on rc=0
+SET SET SET SET INSERT 0 50 400 round 9 ooc=off rc=0
+SET SET SET SET INSERT 0 50 400 round 10 ooc=on rc=0
+SET SET SET SET INSERT 0 50 400 round 10 ooc=off rc=0
+DELETE 1000
+DROP INDEX
+VACUUM
+DEAD_DONE

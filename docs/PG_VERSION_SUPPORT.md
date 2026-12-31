@@ -5,18 +5,18 @@ the latest patch of each major on
 every push (`cargo pgrx init --download`), so the "Tested patch" column below
 is the floor at the time of writing, not a pin.
 
-The test count is the same on every version: **503 passed / 3 ignored** as of
-v2.19.0.
+The test count is the same on every version: **506 passed / 3 ignored** as of
+v2.20.0.
 
 | Version | Status | Tests | Notes |
 |---|---|---|---|
-| 13.x | ✅ Supported | 503 passed / 3 ignored | `aminsert` 7-arg shape; no `amsummarizing` / `amadjustmembers` fields. |
-| 14.x | ✅ Supported | 503 passed / 3 ignored | `aminsert` gained `indexUnchanged`; no `amsummarizing` field. |
-| 15.x | ✅ Supported | 503 passed / 3 ignored | Same shape as 14. |
-| 16.x | ✅ Supported | 503 passed / 3 ignored | Reference platform during development. |
-| 17.x | ✅ Supported | 503 passed / 3 ignored | Benchmark platform. |
-| 18.x | ✅ Supported | 503 passed / 3 ignored | `relopt_parse_elt` gained `isset_offset`. CI-validated every push (`.github/workflows/test.yml` matrix leg `test (18)`). |
-| 19.x | ✅ Supported | 503 passed / 3 ignored | PostgreSQL 19.0 went GA 2026-11-16; validated on a from-source build of the official `postgresql-19.0.tar.bz2`. pgrx 0.19.4. PG19 C-ABI deltas: `LockBuffer`'s `mode` param became `BufferLockMode::Type` (u32) — shimmed via `relfile::lock_buffer_mode`; `rd_locator.relNumber` same as pg16+. |
+| 13.x | ✅ Supported | 506 passed / 3 ignored | `aminsert` 7-arg shape; no `amsummarizing` / `amadjustmembers` fields. |
+| 14.x | ✅ Supported | 506 passed / 3 ignored | `aminsert` gained `indexUnchanged`; no `amsummarizing` field. |
+| 15.x | ✅ Supported | 506 passed / 3 ignored | Same shape as 14. |
+| 16.x | ✅ Supported | 506 passed / 3 ignored | Reference platform during development. |
+| 17.x | ✅ Supported | 506 passed / 3 ignored | Benchmark platform. |
+| 18.x | ✅ Supported | 506 passed / 3 ignored | `relopt_parse_elt` gained `isset_offset`. CI-validated every push (`.github/workflows/test.yml` matrix leg `test (18)`). |
+| 19.x | ✅ Supported | 506 passed / 3 ignored | PostgreSQL 19.0 went GA 2026-11-16; validated on a from-source build of the official `postgresql-19.0.tar.bz2`. pgrx 0.19.4. PG19 C-ABI deltas: `LockBuffer`'s `mode` param became `BufferLockMode::Type` (u32) — shimmed via `relfile::lock_buffer_mode`; `rd_locator.relNumber` same as pg16+. |
 
 > Test counts and patch versions above are the exact numbers CI
 > installs and reports as of the most recent green run

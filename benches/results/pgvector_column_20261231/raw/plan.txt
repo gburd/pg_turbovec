@@ -1,0 +1,18 @@
+SET
+SET
+CREATE INDEX
+3905 MB
+Limit  (cost=455.07..466.26 rows=10 width=16)
+  InitPlan 1
+    ->  Index Scan using q_pkey on q  (cost=0.27..2.49 rows=1 width=18)
+          Index Cond: (qid = 1)
+  ->  Index Scan using items_hnsw on items  (cost=452.58..1119779.94 rows=999997 width=16)
+        Order By: (embedding <=> (InitPlan 1).col1)
+Limit  (cost=455.07..466.26 rows=10 width=16)
+  InitPlan 1
+    ->  Index Scan using q_pkey on q  (cost=0.27..2.49 rows=1 width=18)
+          Index Cond: (qid = '-1'::integer)
+  ->  Index Scan using items_hnsw on items  (cost=452.58..1119779.94 rows=999997 width=16)
+        Order By: (embedding <=> (InitPlan 1).col1)
+10
+PLAN_DONE

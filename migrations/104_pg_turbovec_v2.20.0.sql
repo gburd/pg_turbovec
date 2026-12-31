@@ -1,0 +1,7 @@
+-- pg_turbovec v2.20.0
+--
+-- MINOR: index pgvector's own `vector` columns directly.  See CHANGELOG.md.
+--
+-- No wire-format change (v8).  One new function, turbovec.enable_pgvector();
+-- `ALTER EXTENSION pg_turbovec UPDATE` adds it
+-- (sql/pg_turbovec--2.19.0--2.20.0.sql).

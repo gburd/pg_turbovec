@@ -1,0 +1,32 @@
+107 MB
+== 8192-d, workers=0
+Limit  (cost=4019.25..4019.88 rows=10 width=12)
+    ->  Limit  (cost=0.00..0.06 rows=1 width=322)
+          ->  Seq Scan on wide wide_1  (cost=0.00..16637.00 rows=300000 width=322)
+  ->  Index Scan using wide_tv on wide  (cost=4019.19..22769.89 rows=300000 width=12)
+== 8192-d, workers=2
+Limit  (cost=4019.25..4019.88 rows=10 width=12)
+    ->  Limit  (cost=0.00..0.06 rows=1 width=322)
+          ->  Seq Scan on wide wide_1  (cost=0.00..16637.00 rows=300000 width=322)
+  ->  Index Scan using wide_tv on wide  (cost=4019.19..22769.89 rows=300000 width=12)
+== 8192-d, workers=8
+Limit  (cost=4019.25..4019.88 rows=10 width=12)
+    ->  Limit  (cost=0.00..0.06 rows=1 width=322)
+          ->  Seq Scan on wide wide_1  (cost=0.00..16637.00 rows=300000 width=322)
+  ->  Index Scan using wide_tv on wide  (cost=4019.19..22769.89 rows=300000 width=12)
+== hnsw and ivf, [] LIMIT 10
+Limit  (cost=43.42..49.05 rows=10 width=16)
+  ->  Index Scan using items_ivf on items  (cost=40.93..562522.49 rows=999933 width=16)
+== hnsw and ivf, [] LIMIT 100
+Limit  (cost=43.42..99.67 rows=100 width=16)
+  ->  Index Scan using items_ivf on items  (cost=40.93..562522.49 rows=999933 width=16)
+== hnsw and ivf, [WHERE id < 500000] LIMIT 10
+Limit  (cost=43.42..50.91 rows=10 width=16)
+  ->  Index Scan using items_ivf on items  (cost=40.93..373173.25 rows=497948 width=16)
+== hnsw and ivf, [WHERE id < 500000] LIMIT 100
+Limit  (cost=43.42..118.36 rows=100 width=16)
+  ->  Index Scan using items_ivf on items  (cost=40.93..373173.25 rows=497948 width=16)
+== ivf alone
+Limit  (cost=43.42..49.05 rows=10 width=16)
+  ->  Index Scan using items_ivf on items  (cost=40.93..562522.49 rows=999933 width=16)
+COST_DONE

@@ -519,7 +519,7 @@ SET turbovec.cache_size_mb = 256;
 -- cold pages are read on demand. This is THE mechanism that lets a
 -- >RAM IVF index be queried at all (pairs with the v1.12.0
 -- out-of-core BUILD). All index data is read through the buffer
--- cache (no relfile mmap; see docs/BUFFER_CACHE_ONLY_DESIGN.md).
+-- cache (no relfile mmap; see docs/ARCHITECTURE.md § 8.1).
 --
 --   * auto (DEFAULT): cell-scoped only when the index codes exceed
 --     0.5 * cache_size_mb -- i.e. the index that actually needs
@@ -550,7 +550,7 @@ SET turbovec.out_of_core = auto;
 -- toggle. Size shared_buffers to hold the hot (compressed) index for
 -- best cold-fill latency -- pg_turbovec's 7-15x compression is what
 -- makes "the index fits shared_buffers" achievable where fp32 HNSW
--- could not. See docs/BUFFER_CACHE_ONLY_DESIGN.md.
+-- could not. See docs/ARCHITECTURE.md § 8.1.
 
 -- Normalise embeddings on insert. Useful if your embedding
 -- producer doesn't normalise; lets you use cosine distance
@@ -746,9 +746,10 @@ The pgrx test cluster default is 128 MiB; production should run with
   N)`) + `turbovec.out_of_core` so only the probed cells' pages are
   read — the resident set is then O(probes/lists) of the index, not
   the whole thing.
-- Warm queries never touch the buffer manager (the prepared index is
-  cached per-backend); `shared_buffers` sizing only affects cold
-  cache-fill latency. Lower `shared_buffers` will not corrupt
+- Once a backend has cached the index, a query reads only the meta page
+  and the heap rows it rechecks through `shared_buffers`, plus the probed
+  cells when it is served out of core; otherwise `shared_buffers` sizing
+  only affects cold cache-fill latency. Lower `shared_buffers` will not corrupt
   anything; it'll just make cold-fill p50 noisier as buffer-manager
   evictions force refills.
 

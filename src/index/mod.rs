@@ -11,7 +11,7 @@
 //! - `page.rs` — meta-page byte layout for the relfile main fork.
 //! - `relfile.rs` — buffer-manager I/O for the relfile pages (the
 //!   single path for all index reads; see
-//!   docs/BUFFER_CACHE_ONLY_DESIGN.md).
+//!   docs/ARCHITECTURE.md § 8.1).
 //! - `build.rs` — `ambuild` / `ambuildempty`.
 //! - `insert.rs` — `aminsert`.
 //! - `scan.rs` — `ambeginscan` / `amrescan` / `amgettuple` /

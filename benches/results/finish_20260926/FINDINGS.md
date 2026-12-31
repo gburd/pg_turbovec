@@ -24,7 +24,7 @@ not CPU work. Parallelizing `ReadBufferExtended` from Rust threads inside a
 backend is unsafe — PG's buffer manager and relation access are not thread-safe
 off the backend's own thread. A real improvement would need a larger change
 (buffer prefetch via `PrefetchBuffer`, a bulk multi-block read, or bringing back
-a controlled mmap — which BUFFER_CACHE_ONLY_DESIGN.md deliberately forbids for
+a controlled mmap — which docs/ARCHITECTURE.md § 8.1 deliberately forbids for
 managed-PG). **Decision: do NOT code a cold-scan change now.** The measured fact
 (repack was 99% of the CPU cold cost and is now fixed; the rest is I/O) is the
 deliverable. Prefetch is a future L-effort item gated on its own measurement.

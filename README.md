@@ -841,10 +841,8 @@ lets you pass an allowlist for hybrid retrieval).
 > O(probes·cell_size) by gathering only the probed cells' pages
 > through the buffer manager.
 >
-> Architecture: [`docs/ARCHITECTURE.md` § 8.1 "Index AM ·
-> buffer-cache-only reads"](docs/ARCHITECTURE.md#81-index-am--buffer-cache-only-reads).
-> Design rationale for the (now-shipped) buffer-cache-only read path:
-> [`docs/BUFFER_CACHE_ONLY_DESIGN.md`](docs/BUFFER_CACHE_ONLY_DESIGN.md).
+> The reasons, and what must stay true:
+> [`docs/ARCHITECTURE.md` § 8.1](docs/ARCHITECTURE.md#81-all-index-reads-go-through-the-buffer-manager).
 > Historical mmap-era benchmarks (v1.5.0–v1.18.x, since removed):
 > [`docs/RECALL.md § 2.5–2.6`](docs/RECALL.md).
 

@@ -7964,7 +7964,7 @@ mod tests {
     // Phase R-3 (v1.5.0) shipped an opt-out relfile-mmap fast path
     // for the static regions (blocked codes + rotation + inline
     // codebook); it was removed in v1.19.0 (buffer-cache-only reads,
-    // see docs/BUFFER_CACHE_ONLY_DESIGN.md) and the `turbovec.
+    // see docs/ARCHITECTURE.md § 8.1) and the `turbovec.
     // mmap_static_blocked` fallback GUC that toggled it was removed
     // in v1.22.0. The tests below originally compared the mmap path
     // against the buffer-manager fallback; that comparison no longer

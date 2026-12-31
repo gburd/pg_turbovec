@@ -957,11 +957,7 @@ approximate-by-design: heap visibility is the source of truth
 and `xs_recheckorderby = true` (asserted unconditionally in
 `amgettuple`) recomputes the ORDER BY expression from the heap
 tuple, correcting any ranking error caused by the mmap'd image
-lagging a just-committed insert. See
-[`docs/ARCHITECTURE.md` § "Index AM · mmap isolation
-contract"](ARCHITECTURE.md#index-am--mmap-isolation-contract)
-for the full argument and worked examples (concurrent aminsert,
-concurrent ambulkdelete, REINDEX).
+lagging a just-committed insert.
 
 **Re-bench on arnold:** _pending—validation against the same
 `shared_buffers=512MB` 1 M × 1536-d dbpedia corpus is queued for
@@ -1029,7 +1025,7 @@ the arnold-scale win.
 > **Update (v1.19.0, then v1.22.0):** the relfile mmap fast path
 > this section describes was removed in v1.19.0 (buffer-cache-only
 > reads are now the only read path; see
-> `docs/BUFFER_CACHE_ONLY_DESIGN.md`), and the fallback GUC
+> `docs/ARCHITECTURE.md` § 8.1), and the fallback GUC
 > (`turbovec.mmap_static_blocked`) named throughout this section was
 > itself removed in v1.22.0 after its documented one-minor
 > deprecation window. The `relfile_mmap_static_round_trip_matches_

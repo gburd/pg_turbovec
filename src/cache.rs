@@ -763,7 +763,7 @@ impl OocIvfIndex {
         // are read (cell-scoped), so the resident codes stay bounded
         // at O(probes * cell_size), not O(n). All index data goes
         // through `ReadBufferExtended` — see
-        // docs/BUFFER_CACHE_ONLY_DESIGN.md.
+        // docs/ARCHITECTURE.md § 8.1.
         //
         // SAFETY: `rel` is a live index relation reference held by
         // the scan for the call's duration.

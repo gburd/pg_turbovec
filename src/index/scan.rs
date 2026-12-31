@@ -581,7 +581,7 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
                     // Cache miss: build the read-only handle from the
                     // relfile via the buffer manager (all index data is
                     // read through `ReadBufferExtended`; see
-                    // docs/BUFFER_CACHE_ONLY_DESIGN.md).
+                    // docs/ARCHITECTURE.md § 8.1).
                     //
                     // We materialise a read-only `ReadOnlyIndex` here,
                     // NOT a full `IdMapIndex`: the scan path only needs
@@ -984,7 +984,7 @@ unsafe fn install_whole_index(
     // visibility + `xs_recheckorderby` remain the correctness
     // backstops; the buffer manager is the single source of truth
     // for page access (consistent pinning/locking, crash + streaming-
-    // replication semantics). See docs/BUFFER_CACHE_ONLY_DESIGN.md.
+    // replication semantics). See docs/ARCHITECTURE.md § 8.1.
     let stored_index: cache::ReadOnlyIndex = if meta.has_prepared_layout() {
         // Prepared layout: read the persisted rotation + inline
         // codebook through the buffer manager, and RECOMPUTE the
@@ -1151,7 +1151,7 @@ unsafe fn try_install_ooc(
     // code pages via `ReadBufferExtended`, so the resident set stays
     // bounded at O(probes * cell_size) — out-of-core serving needs
     // cell-contiguous layout + range-scoped reads, NOT mmap. See
-    // docs/BUFFER_CACHE_ONLY_DESIGN.md.
+    // docs/ARCHITECTURE.md § 8.1.
 
     // Bounded regions: coarse centroids + cell directory. wire v8:
     // the rotation is NOT read from disk anymore (turbovec 1.0.0

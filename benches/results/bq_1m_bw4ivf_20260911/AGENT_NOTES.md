@@ -28,7 +28,7 @@ widening the rerank window 32 -> 2000 at p=128 leaves recall at 0.959 for
 every one of the 7 windows -- it does not move by a single query. Flat is
 at **1.000**.
 
-Recall is CPU-independent (BQ_RECALL_BENCH.md § 2). So even if every p50 in
+Recall is CPU-independent (benches/scripts/README.md). So even if every p50 in
 the artefact were thrown away as contended, bw4 IVF still loses at the two
 highest targets on recall alone. The latency table is corroboration, not
 the load-bearing evidence. I would lead with the ceiling and treat the
@@ -55,7 +55,7 @@ there is no target at which IVF is given an opening.
   the RSS figure -- the user is weighing enabling `lists` on a production
   index, and 6.8x build for a latency loss is part of the cost.
 - **Storage overhead of IVF at bw4: +0.75 %** (559.95 -> 564.17 B/vec).
-  Do NOT compare that to § 0.6e's "+3.1 % at bw1" as a bit-width effect:
+  Do NOT compare that to the 2.8.0 run's "+3.1 % at bw1" as a bit-width effect:
   that is cross-run, and per the resolvability caveat the two runs may not
   share corpus geometry. Within this run it is +0.75 %, full stop.
 - **GT build was 438.4 s**, not the ~275 s the brief quoted. Firmly in the

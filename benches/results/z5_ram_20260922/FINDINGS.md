@@ -75,8 +75,8 @@ order: the `Vec<Vec<Vec<u32>>>` per-block assignment collect
 2. **A separate, arguably more serious defect exists:** IVF builds are not
    memory-bounded at 10M × 1024-d. This project targets ">1.7M in production"
    and "1-trillion scale via partitioning" — a 10M-row partition that cannot
-   be indexed on a 61 GB host is a real ceiling. `docs/BQ_RECALL_BENCH`
-   § 0.6e already noted a "20.3 GB OOM-killed build" with unbounded `mwm` at
+   be indexed on a 61 GB host is a real ceiling. `docs/PRODUCTION.md`
+   already noted a "20.3 GB OOM-killed build" with unbounded `mwm` at
    1M; this shows the same failure at 10M **with** `mwm` set.
 3. The `shared_preload_libraries` lesson from the previous run was applied
    (20 GUCs verified registered before any measurement).

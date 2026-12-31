@@ -532,10 +532,10 @@ reloption is documented.
 > `contended_flag = true` (the host could not reach the harness's 1.5 load gate
 > — an unrelated stuck process pinned its idle floor near 2.0). That was fixed
 > and the sweep re-run on 2026-09-10: **recall reproduced exactly**, the
-> contended p50s were uniformly **14–16 % pessimistic**, and the matched-recall
+> repeat was **11–17 % faster**, and the matched-recall
 > **ratios held to two decimal places** (2.70 → 2.75× and 6.13 → 6.09×). So the
 > milliseconds below are ~15 % conservative and the ratios are confirmed.
-> Detail and the clean artefact: `docs/BQ_RECALL_BENCH.md` § 0.
+> Detail and the clean artefact: [`docs/ONEBIT_BQ.md`](ONEBIT_BQ.md#recall-and-latency-by-window).
 
 R@10 across the window sweep (1-bit): 0.744 @ 32, 0.899 @ 100, 0.967 @ 256,
 0.981 @ 400, 0.994 @ 800, 1.000 @ 2000. 2-bit is already 0.993 at window 32,
@@ -544,21 +544,20 @@ so **this corpus cannot separate 2-bit from 4-bit on recall** (both are
 was run for.
 
 **Depth matters more than k=10 suggests.** R@100 for 1-bit tops out at 0.981
-(window 2000) and is only 0.948 at the `auto` default, while 2-bit reaches
+(window 2000) and is only 0.948 at window 1024, while 2-bit reaches
 1.000 by window 800. If you paginate or re-rank past the top 10, budget a
 wider window than the R@10 numbers imply.
 
 **Dimension matters more than anything else for 1-bit.** A 256/512/1024-d
-sweep on the same corpus (`docs/BQ_RECALL_BENCH.md` § 0.6c) shows the rerank
-window 1-bit needs versus 2-bit for R@10 ≥ 0.95 collapsing **125× → 25× → 8×**
+sweep on the same corpus ([`docs/ONEBIT_BQ.md`](ONEBIT_BQ.md#dimension)) shows the rerank
+window 1-bit needs versus 2-bit for R@10 ≥ 0.95 collapsing **40× → 25× → 8×**
 as dim rises, and its storage edge improving (1.90× → 1.97×). At 256-d it needs
 to rerank 6.4 % of the corpus for R@10 ≥ 0.99 — unusable. **Prefer 1-bit at
 768-d and above.** (Caveat: the low dims are prefix slices of the 1024-d
 embedding, not native models, so that is an upper bound on the penalty.)
 
-Full curve, the four predictions registered *before* the run (all four
-held), and the caveats — single corpus, single dim, shared host, no IVF arm
-— are in [`docs/BQ_RECALL_BENCH.md`](BQ_RECALL_BENCH.md) § 0. Artefact:
+Full curve, the IVF results, and what they do not show:
+[`docs/ONEBIT_BQ.md`](ONEBIT_BQ.md). Artefact:
 `benches/results/bq_frontier_20260908/`.
 
 ## 2.2 Real-world recall on dbpedia-entities-openai-1M (1 M × 1536-d)

@@ -865,24 +865,24 @@ or index-AM change). Full guide with worked CTEs:
 IVF path and has been out-of-core end-to-end since v1.13.0.
 
 **The trade in one paragraph.** IVF prunes the scan to the nearest
-`turbovec.probes` cells, so it trades a *bounded* recall ceiling for a smaller
+`turbovec.probes` cells, so it trades recall for a smaller
 scan. That helps when your scan is the bottleneck and hurts when it is not.
-Measured guidance (`docs/BQ_RECALL_BENCH.md` § 0.6e, § 0.6g):
+Measured guidance ([`ONEBIT_BQ.md`](ONEBIT_BQ.md#measured-results)):
 
 | your situation | recommendation |
 |---|---|
 | `bit_width = 1`, n ≳ 1M, target ≲ R@10 0.95 | **use `lists = N`** — measured 38–47 % faster |
-| `bit_width = 1`, target ≳ R@10 0.98 | **flat** — IVF cannot reach it at any `probes` |
-| `bit_width ≥ 2`, up to ~1M | **flat** — the scan is already cheap. Measured for both 2-bit *and* 4-bit at 1M: 4-bit flat is 6.08 ms at R@10 = **1.000** (window 32), while IVF cannot reach R@10 ≥ 0.98 at any `probes` and is 62 % slower where it does reach. |
-| n well below ~1M | **flat** — measured to win at every target at 250k |
+| `bit_width = 1`, target ≳ R@10 0.98 | **flat** — IVF needs so many `probes` that it gains little or loses |
+| `bit_width ≥ 2`, up to ~1M | **flat** — the scan is already cheap. Measured for both 2-bit *and* 4-bit at 1M: 4-bit flat is 6.08 ms at R@10 = **1.000** (window 32), while IVF took 16 ms for 0.936 to 0.959, and 174 ms for 0.990 in a later run. |
+| n well below ~1M | **flat** — at 250k, 1-bit IVF saved 10 to 12 % up to R@10 0.95 and lost above; 4-bit was not timed |
 
 **Two costs to weigh before enabling it on a production index:**
 
 1. **IVF caps recall, and widening the rerank window does not fix it.** The
-   ceiling is per-probe-count: 0.986 at `probes = 128`, with R@10 ≥ 0.99
-   unreachable at any setting in the measured runs. The true neighbours are
-   simply not in the probed cells, so no amount of exact re-ranking recovers
-   them. Check this against *your* recall requirement first.
+   ceiling is per-probe-count: 0.986 at `probes = 128` for 1-bit and 2-bit at
+   1M. The true neighbours are simply not in the probed cells, so no amount of
+   exact re-ranking recovers them. Only more probes do, and they cost the time
+   IVF saves. Check this against *your* recall requirement first.
 2. **Build memory.** See the next section — bound `maintenance_work_mem`
    explicitly or a high-dim, many-list build can get the backend OOM-killed.
 
@@ -897,7 +897,7 @@ became gated), so cross-scale deltas there are suggestive rather than measured.
 -- 1. Baseline: what does your CURRENT index give you, at YOUR target?
 --    Use a held-out query set -- rows NOT in the index -- or you will
 --    measure a 1/k floor instead of recall.
-	iming on
+\timing on
 SELECT id FROM docs
  ORDER BY emb OPERATOR(turbovec.<=>) $1 LIMIT 10;   -- repeat, take the median
 

@@ -14,7 +14,7 @@ on top of that single-vector index.
 > (MaxSim re-rank) and `turbovec.rrf_score` (reciprocal rank fusion)
 > ship as SQL functions. Named vectors are a documented schema
 > pattern. Index-native late interaction is a documented future
-> phase — see [the limitation](#the-honest-limitation).
+> phase — see [the limitation](#the-honest-limitation--and-what-colbert_search-f-1-adds).
 
 ---
 

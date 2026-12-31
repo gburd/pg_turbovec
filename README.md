@@ -231,18 +231,18 @@ measurements, enabling IVF at the default `bit_width = 4` makes things
 ### First: do you want IVF at all?
 
 At 1 M × 1024-d with the default `bit_width = 4`
-([`docs/BQ_RECALL_BENCH.md`](docs/BQ_RECALL_BENCH.md) § 0.6g):
+([`docs/ONEBIT_BQ.md`](docs/ONEBIT_BQ.md#ivf-at-2-and-4-bits)):
 
 | config | latency | recall@10 |
 |---|---:|---:|
 | **flat** (`lists = 0`, the default) | **6.08 ms** | **1.000** |
-| `lists = 1024` (≈ √n) | 16.04 ms (62 % slower) | **capped at 0.959** |
+| `lists = 1024` (≈ √n), `probes = 64` | 16.04 ms | 0.936 |
+| `lists = 1024` (≈ √n), `probes = 128` | 16.13 ms | 0.959 |
 
-That recall cap is the important half: at `probes = 128`, widening the rerank
-window from 32 to 2000 left recall at **exactly 0.959** across all eight
-windows. It is a per-probe ceiling, it is CPU-independent, and **no amount of
-tuning removes it.** So IVF is not a free "make it faster" switch — it trades
-a recall ceiling for a smaller scan.
+At `probes = 128`, widening the rerank window from 32 to 2000 left recall at
+**exactly 0.959**: the missing neighbours are in cells the scan did not read.
+Only more probes recover them, and each one gives back some of the time IVF
+saves.  A later run reached 0.990 with 256 probes, much slower than flat.
 
 Our measured decision rule:
 
@@ -250,9 +250,9 @@ Our measured decision rule:
 |---|---|
 | `bit_width ≥ 2` (incl. the default 4), n ≲ 1 M | **`lists = 0`** (flat) — faster *and* exact |
 | `bit_width = 1`, n ≳ 1 M, target recall ≲ 0.95 | **`lists ≈ √n`** — measured 38–47 % faster |
-| `bit_width = 1`, target recall ≳ 0.98 | **`lists = 0`** — IVF cannot reach it |
-| index larger than RAM | **`lists ≈ √n`** — IVF is the only out-of-core query path |
-| n ≫ 1 M with `bit_width ≥ 2` | **measure it** — we have no data above 1 M here |
+| `bit_width = 1`, target recall ≳ 0.98 | **`lists = 0`** — IVF needs so many probes that it gains little or loses |
+| index larger than RAM | **`lists ≈ √n`** with `bit_width ≥ 2` — IVF is the only out-of-core query path |
+| n ≫ 1 M with `bit_width ≥ 2` | **measure it** — at 10 M, 4-bit IVF beat flat only below recall 0.95 on x86, and never on Graviton4 |
 
 ### Second: if you do want it, pick `lists ≈ √n`
 
@@ -280,8 +280,8 @@ SET turbovec.probes = 16;          -- cells scanned per query (default 16)
 SET turbovec.oversample = 2.0;     -- widen the exact-rerank window
 ```
 
-Recall rises with `probes` and saturates at the per-probe ceiling described
-above. Sweep `probes` (8, 16, 32, 64, …) against **your own** ground truth and
+Recall rises with `probes`, up to a full scan at `probes = lists`. Sweep
+`probes` (8, 16, 32, 64, …) against **your own** ground truth and
 stop at the first value that meets your recall target; everything beyond that
 is latency you are paying for nothing.
 
@@ -457,7 +457,7 @@ and deliberately **opt-in, never a default**: it is lossy enough that
 dimension. A corpus whose vectors all share one sign pattern even after
 centering is rejected at build rather than silently returning arbitrary rows.
 **Measured** on 250k x 1024-d Cohere-wiki (AVX2 host, 100 held-out queries,
-exact ground truth): storage is **3.98x smaller** than 4-bit and **2.02x**
+exact ground truth): storage is **3.98x smaller** than 4-bit and **1.97x**
 smaller than 2-bit, but at matched recall it costs **2.7-6.1x the latency**
 and needs a **25x wider** exact-rerank window than 2-bit to clear
 R@10 >= 0.99 (window 800 vs 32). Use it where storage is the binding
@@ -465,28 +465,25 @@ constraint and latency has slack -- never as a default.
 
 **1-bit is a HIGH-DIMENSION technique.** A dim sweep (256/512/1024-d, same
 corpus) shows the penalty collapsing as dimension rises: the rerank window it
-needs versus 2-bit for R@10 >= 0.95 goes **125x (256-d) -> 25x (512-d) -> 8x
+needs versus 2-bit for R@10 >= 0.95 goes **40x (256-d) -> 25x (512-d) -> 8x
 (1024-d)**, and its storage edge improves too (1.90x -> 1.97x vs 2-bit). At
 256-d it needs to rerank 6.4% of the corpus to reach R@10 >= 0.99, which makes
 it **effectively unusable at 256-d and below**. Prefer it at 768-d and up.
 
-The **storage, recall and latency ratios** are all confirmed: the original
-timings were taken on a host that could not reach the harness's load gate, so
-the sweep was re-run after that was fixed. Recall reproduced exactly, the
-contended p50s proved uniformly 14-16% pessimistic, and **the ratios held to
-two decimal places** (2.70 -> 2.75x and 6.13 -> 6.09x). Absolute milliseconds
-quoted below are therefore ~15% conservative. Full curve, the resolution, and
-the pre-registered predictions:
-[`docs/BQ_RECALL_BENCH.md`](docs/BQ_RECALL_BENCH.md) § 0. It composes
+A repeat of the sweep on a quieter host gave the same recall and nearly the same
+ratios (2.75x and 6.09x instead of 2.70x and 6.13x).  In these runs 2-bit and
+4-bit scans used several cores and 1-bit scans one; since 2.14.0 all use one by
+default, and the ratios have not been measured again.  All results, and what
+they do not show: [`docs/ONEBIT_BQ.md`](docs/ONEBIT_BQ.md). It composes
 with `lists = N` (IVF): `WITH (lists = N, bit_width = 1)` stores the sign
 codes cell-contiguous and probes only `turbovec.probes` cells, combining
 the storage win with the scan win.
 
 **When IVF actually pays for 1-bit** (measured on a real 1M x 1024-d Cohere
 corpus, AVX-512): at **1M rows** IVF beats flat by **47% at R@10 >= 0.90** and
-**38% at R@10 >= 0.95** -- but it CANNOT reach R@10 >= 0.99 at all, because
-cell-restricted search caps recall per probe count (0.986 max at probes=128).
-At 250k rows flat wins at every target. And for `bit_width >= 2` flat wins
+**38% at R@10 >= 0.95**.  Above that it needs so many probes that the gain is
+gone: 128 probes reached 0.986 at most.  At 250k rows IVF saved only 10-12% at
+those two targets and lost at 0.98. And for `bit_width >= 2` flat wins
 everywhere up to 1M, because 2-bit only needs a 32-wide rerank window so its
 full scan is already cheap. So: **1-bit + n >= ~1M + target <= ~0.95 -> use
 lists = N; otherwise flat.**
@@ -495,7 +492,7 @@ lists = N; otherwise flat.**
 > supported. `WITH (lists = N)` composes with **every** `bit_width` and always
 > has -- 4-bit IVF is the original IVF path, out-of-core end-to-end since
 > v1.13.0. If you are on 4-bit and want IVF, nothing is blocking you;
-> see [`docs/BQ_RECALL_BENCH.md`](docs/BQ_RECALL_BENCH.md) 0.6g for what to
+> see [`docs/ONEBIT_BQ.md`](docs/ONEBIT_BQ.md#ivf-at-2-and-4-bits) for what to
 > expect and what has actually been measured. Note an `INSERT` into an existing
 IVF+BQ index appends rather than placing the row in its cell, which
 degrades that index to a flat Hamming scan until the next `REINDEX` —
@@ -1014,6 +1011,8 @@ The `real[]` (or `text`) bridge is the supported interop path.
   search guide**: partial index vs in-kernel allowlist `knn()` vs
   iterative scan, a decision matrix, and the measured allowlist
   selectivity crossover.
+- [`docs/ONEBIT_BQ.md`](docs/ONEBIT_BQ.md) - 1-bit indexes: when to use
+  them, how they work, and measured size, recall, and latency.
 - [`docs/HYBRID_SEARCH.md`](docs/HYBRID_SEARCH.md) - **multivector &
   hybrid breadth guide**: ColBERT MaxSim re-rank (`max_sim`),
   dense+sparse reciprocal rank fusion (`rrf_score` + CTE recipe), and

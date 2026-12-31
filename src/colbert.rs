@@ -51,6 +51,7 @@
 
 use std::collections::HashMap;
 
+use pgrx::PgRelation;
 use pgrx::prelude::*;
 use turbovec::IdMapIndex;
 
@@ -58,7 +59,12 @@ use crate::cache::{self, CacheKey};
 use crate::guc;
 use crate::index::relfile;
 use crate::kernels;
+use crate::relation::{attnum_for, qualified_name, row_signature, select_each};
 use crate::vec::Vector;
+
+/// Upper bound for `per_token_k` and `candidate_n`, the same as for
+/// `turbovec.search_k`.  Both size result buffers.
+const MAX_CANDIDATES: i32 = 100_000;
 
 #[allow(clippy::too_many_arguments)]
 #[pg_extern(stable, parallel_safe)]
@@ -75,17 +81,12 @@ fn colbert_search(
     if k <= 0 {
         error!("turbovec.colbert_search: k must be positive (got {})", k);
     }
-    if per_token_k <= 0 {
-        error!(
-            "turbovec.colbert_search: per_token_k must be positive (got {})",
-            per_token_k
-        );
-    }
-    if candidate_n <= 0 {
-        error!(
-            "turbovec.colbert_search: candidate_n must be positive (got {})",
-            candidate_n
-        );
+    for (name, value) in [("per_token_k", per_token_k), ("candidate_n", candidate_n)] {
+        if !(1..=MAX_CANDIDATES).contains(&value) {
+            error!(
+                "turbovec.colbert_search: {name} must be between 1 and {MAX_CANDIDATES} (got {value})"
+            );
+        }
     }
     if !(2..=4).contains(&bit_width) {
         error!(
@@ -215,6 +216,9 @@ fn colbert_search(
 /// fetches each candidate doc's full token array from the heap BY
 /// CTID (the index keys slots by TID, not by the bigint id column)
 /// and exact-MaxSim-reranks, returning the top-`k` `(id, score)`.
+///
+/// The table stays locked from before the index is read until the docs are
+/// fetched, so that VACUUM cannot truncate away a page a TID points to.
 #[allow(clippy::too_many_arguments)]
 fn colbert_search_persistent(
     rel: pg_sys::Oid,
@@ -227,7 +231,8 @@ fn colbert_search_persistent(
     per_token_k: usize,
     candidate_n: usize,
 ) -> Option<Vec<(i64, f64)>> {
-    let indexoid = find_colbert_index(rel, token_col)?;
+    let heap = unsafe { PgRelation::with_lock(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE) };
+    let indexoid = unsafe { find_colbert_index(&heap, attnum_for(rel, token_col))? };
 
     // Load (or warm-hit) the persistent token index as a read-only
     // handle, plus its per-slot tombstone bitmap (VACUUM-deleted
@@ -305,14 +310,11 @@ fn colbert_search_persistent(
             .then(a.0.cmp(&b.0))
     });
     docs.truncate(candidate_n);
-    let candidate_tids: Vec<u64> = docs.into_iter().map(|(t, _)| t).collect();
-    if candidate_tids.is_empty() {
-        return Some(Vec::new());
-    }
+    let candidate_tids = unsafe { visible_versions(&heap, docs.into_iter().map(|(t, _)| t)) };
 
     // Stage 2: exact MaxSim rerank from the heap token arrays, fetched
     // by ctid.
-    let doc_tokens = fetch_doc_tokens_by_ctid(rel, id_col, token_col, dim, &candidate_tids);
+    let doc_tokens = fetch_doc_tokens_by_ctid(rel, id_col, token_col, dim, candidate_tids);
     let q_norm: Vec<Vec<f32>> = query
         .iter()
         .map(|q| {
@@ -336,36 +338,74 @@ fn colbert_search_persistent(
     Some(scored)
 }
 
-/// Find a persistent ColBERT index on `token_col` of `rel`: a
-/// `turbovec`-AM index whose single key column is `token_col`. Returns
-/// the index relation oid, or `None` if there isn't one. We confirm
-/// the colbert KIND by reading the index meta in
-/// [`load_persistent_colbert`] (the opclass alone is enough to find
-/// it; the meta byte is authoritative).
-fn find_colbert_index(rel: pg_sys::Oid, token_col: &str) -> Option<pg_sys::Oid> {
-    // pg_index.indkey is an int2vector of heap attnums; match the
-    // single-column index whose attnum is token_col's, on the
-    // turbovec access method. A colbert index is single-column over
-    // the vector[] token column.
-    let oid: Option<pg_sys::Oid> = Spi::get_one_with_args(
-        "SELECT i.indexrelid \
-         FROM   pg_index i \
-         JOIN   pg_class c   ON c.oid = i.indexrelid \
-         JOIN   pg_am   am  ON am.oid = c.relam \
-         JOIN   pg_attribute a ON a.attrelid = i.indrelid \
-                              AND a.attnum = i.indkey[0] \
-         WHERE  i.indrelid = $1 \
-           AND  am.amname = 'turbovec' \
-           AND  i.indnatts = 1 \
-           AND  a.attname = $2 \
-           AND  NOT a.attisdropped \
-         ORDER  BY i.indexrelid \
-         LIMIT  1",
-        &[rel.into(), token_col.into()],
-    )
-    .ok()
-    .flatten();
-    oid.filter(|o| *o != pg_sys::InvalidOid)
+/// Find a persistent ColBERT index on column `attnum` of `heap` that covers
+/// all of the table's docs. We confirm the colbert KIND by reading the index
+/// meta in [`load_persistent_colbert`].
+///
+/// An invalid or partial index may lack docs, and so does one on a table
+/// with inheritance children, whose rows it does not cover. Any relation but
+/// a plain heap table has no TIDs an index could return.
+///
+/// # Safety
+/// The caller holds a lock on `heap`.
+unsafe fn find_colbert_index(heap: &PgRelation, attnum: i16) -> Option<pg_sys::Oid> {
+    if !(heap.is_table() || heap.is_matview())
+        || (*heap.rd_rel).relam != pg_sys::HEAP_TABLE_AM_OID
+        || pg_sys::has_subclass(heap.oid())
+    {
+        return None;
+    }
+    let am = pg_sys::get_index_am_oid(c"turbovec".as_ptr(), false);
+    let lock = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+    let indexes = pg_sys::RelationGetIndexList(heap.as_ptr());
+    (0..pg_sys::list_length(indexes))
+        .map(|i| PgRelation::with_lock(pg_sys::list_nth_oid(indexes, i), lock))
+        .find(|index| {
+            let form = &*index.rd_index;
+            (*index.rd_rel).relam == am
+                && form.indisvalid
+                && form.indnatts == 1
+                && form.indkey.values.as_slice(1)[0] == attnum
+                && pg_sys::RelationGetIndexPredicate(index.as_ptr()).is_null()
+        })
+        .map(|index| index.oid())
+}
+
+/// The TIDs of the row versions the active snapshot sees, for the rows whose
+/// index entries have the given TIDs. The two differ after a HOT update: the
+/// index keeps the TID of the row's first version.
+///
+/// # Safety
+/// `heap` is a heap table, locked since before the index was read.
+unsafe fn visible_versions(
+    heap: &PgRelation,
+    tids: impl Iterator<Item = u64>,
+) -> Vec<pg_sys::ItemPointerData> {
+    let snapshot = pg_sys::GetActiveSnapshot();
+    let mut visible = Vec::new();
+    for tid in tids {
+        let (block, offset) = pgrx::itemptr::u64_to_item_pointer_parts(tid);
+        let mut tid = pg_sys::ItemPointerData::default();
+        pgrx::itemptr::item_pointer_set_all(&mut tid, block, offset);
+        let mut tuple = pg_sys::HeapTupleData::default();
+
+        let buffer = pg_sys::ReadBuffer(heap.as_ptr(), block);
+        pg_sys::LockBuffer(buffer, relfile::lock_buffer_mode(pg_sys::BUFFER_LOCK_SHARE));
+        let found = pg_sys::heap_hot_search_buffer(
+            &mut tid,
+            heap.as_ptr(),
+            buffer,
+            snapshot,
+            &mut tuple,
+            std::ptr::null_mut(),
+            true,
+        );
+        pg_sys::UnlockReleaseBuffer(buffer);
+        if found {
+            visible.push(tid);
+        }
+    }
+    visible
 }
 
 /// Load the persistent ColBERT token index as a read-only scan
@@ -441,7 +481,7 @@ unsafe fn load_persistent_colbert_inner(
     // rather than the OOC cell-scoped path — colbert_search is a
     // function call, not a planner scan; the whole-load path is the
     // simplest correct reuse and the cache keeps it warm across calls.
-    let (codes, scales, ids) = relfile::read_full(index_rel, &meta);
+    let (meta, codes, scales, ids) = relfile::read_full_consistent(index_rel, &meta);
     let stored = if meta.has_prepared_layout() {
         // wire v8 / turbovec 1.0.0: codebook + rotation derived from
         // (bit_width, dim); the SIMD-blocked layout is recomputed inside
@@ -470,95 +510,75 @@ unsafe fn load_persistent_colbert_inner(
     };
     let bytes_per_vec = (meta.dim as usize * meta.bit_width as usize) / 8 + 4 + 64;
     let total_bytes = bytes_per_vec * (meta.n_vectors as usize).max(1);
+    let version_as_i64 = meta.am_version as i64;
     let handle = cache::scan_install(key, stored, total_bytes, relfile_node, version_as_i64);
     Some((handle, tombstones))
 }
 
-/// Stage-2 token fetch for the persistent path: the persistent index
-/// keys token slots by heap TID, so candidates are TIDs. Fetch each
-/// candidate doc's `(id_col, tokens)` from the heap BY CTID. Mirrors
-/// [`fetch_doc_tokens`] but matches on `ctid` instead of the bigint
-/// id column, and returns the doc's bigint `id_col` value (so the
-/// final result is keyed by the user's id, not the TID).
+/// Stage-2 token fetch for the persistent path: like [`fetch_doc_tokens`],
+/// but for the row versions at `tids`.
 fn fetch_doc_tokens_by_ctid(
     rel: pg_sys::Oid,
     id_col: &str,
     token_col: &str,
     dim: usize,
-    candidate_tids: &[u64],
+    tids: Vec<pg_sys::ItemPointerData>,
 ) -> Vec<(i64, Vec<f32>)> {
-    if candidate_tids.is_empty() {
-        return Vec::new();
-    }
-    let qualified = qualified_name(rel);
+    let condition = "d.ctid OPERATOR(pg_catalog.=) ANY ($1)";
+    let args = [tids.into()];
+    read_docs(rel, id_col, token_col, dim, condition, &args, "d.ctid")
+}
+
+/// Read the docs of `rel` (aliased `d`) that satisfy the SQL `condition`, as
+/// `(doc_id, flat n_tok*dim token buffer)`, in the given `order`. Skips a doc
+/// with a token that is not `dim` finite values: it cannot be scored.
+fn read_docs(
+    rel: pg_sys::Oid,
+    id_col: &str,
+    token_col: &str,
+    dim: usize,
+    condition: &str,
+    args: &[pgrx::datum::DatumWithOid<'_>],
+    order: &str,
+) -> Vec<(i64, Vec<f32>)> {
+    let table = qualified_name(rel);
     let id_q = pgrx::spi::quote_identifier(id_col);
     let tok_q = pgrx::spi::quote_identifier(token_col);
-
-    // Decode each TID back to a (block, offset) ctid literal
-    // '(block,offset)'. item_pointer_to_u64 encodes (block << 16 |
-    // offset) in pgrx's canonical form; decode it the same way.
-    let in_list = candidate_tids
-        .iter()
-        .map(|t| {
-            let (block, off) = pgrx::itemptr::u64_to_item_pointer_parts(*t);
-            format!("'({block},{off})'::tid")
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-
+    // One row per token. The order keeps the tokens of a doc together, and
+    // the ordinality keeps them in array order (determinism).
     let sql = format!(
-        "SELECT ({id_q})::bigint AS doc_id, \
-                t::turbovec.vector::real[] AS tok \
-         FROM   {qualified}, unnest({tok_q}) WITH ORDINALITY AS u(t, ord) \
-         WHERE  ctid IN ({in_list}) \
-         ORDER  BY ctid, u.ord"
+        "SELECT (d.{id_q})::bigint, u.token::turbovec.vector::real[] \
+         FROM   {table} AS d, \
+                pg_catalog.unnest(d.{tok_q}) WITH ORDINALITY AS u(token, ord) \
+         WHERE  {condition} \
+         ORDER  BY {order}, u.ord"
     );
 
-    let mut out: Vec<(i64, Vec<f32>)> = Vec::new();
-    let mut cur_id: Option<i64> = None;
-    let mut cur_flat: Vec<f32> = Vec::new();
-    let mut cur_bad = false;
-    Spi::connect(|client| {
-        let tup_iter = match client.select(&sql, None, &[]) {
-            Ok(t) => t,
-            Err(e) => error!("turbovec.colbert_search: SPI select failed: {}", e),
+    let mut docs: Vec<(i64, Vec<f32>)> = Vec::new();
+    // Set while the doc at the end of `docs` turned out to be unusable.
+    let mut bad = false;
+    select_each(&sql, args, |row| {
+        let (id, token) = unsafe { (row.get::<i64>(1), row.get::<Vec<Option<f32>>>(2)) };
+        let (Some(id), Some(token)) = (id, token) else {
+            return;
         };
-        for row in tup_iter {
-            let id: Option<i64> = row.get(1).ok().flatten();
-            let tok: Option<Vec<Option<f32>>> = row.get(2).ok().flatten();
-            let (Some(id), Some(tok)) = (id, tok) else {
-                continue;
-            };
-            if cur_id != Some(id) {
-                if let Some(prev) = cur_id.take() {
-                    if !cur_bad && !cur_flat.is_empty() {
-                        out.push((prev, std::mem::take(&mut cur_flat)));
-                    }
-                }
-                cur_id = Some(id);
-                cur_flat = Vec::new();
-                cur_bad = false;
+        if docs.last().is_none_or(|(last, _)| *last != id) {
+            if bad {
+                docs.pop();
             }
-            if tok.len() != dim {
-                cur_bad = true;
-                continue;
-            }
-            for v in &tok {
-                let v = v.unwrap_or(f32::NAN);
-                if !v.is_finite() {
-                    cur_bad = true;
-                    break;
-                }
-                cur_flat.push(v);
-            }
+            bad = false;
+            docs.push((id, Vec::new()));
         }
-        if let Some(prev) = cur_id.take() {
-            if !cur_bad && !cur_flat.is_empty() {
-                out.push((prev, std::mem::take(&mut cur_flat)));
-            }
+        bad |= token.len() != dim || token.iter().any(|v| !v.is_some_and(f32::is_finite));
+        if !bad {
+            let (_, tokens) = docs.last_mut().expect("pushed above");
+            tokens.extend(token.into_iter().flatten());
         }
     });
-    out
+    if bad {
+        docs.pop();
+    }
+    docs
 }
 
 /// Stage 1: build/load the backend-cached flat token index and return
@@ -591,7 +611,7 @@ fn stage1_candidates(
         dim: dim as u32,
     };
     let relfile = cache::current_relfilenode(rel);
-    let n_rows = relation_row_count(rel);
+    let signature = row_signature(rel, attnum_for(rel, id_col), normalise);
 
     // Flatten the query tokens into the row-major buffer the kernel
     // wants: nq * dim, normalised if configured.
@@ -609,7 +629,7 @@ fn stage1_candidates(
     // built) token index, returning slot->doc-id hits and their
     // scores. The slot->doc map lives process-local in SLOT_DOC,
     // keyed identically to the index cache, so a warm hit reuses it.
-    let warm = cache::lookup(key, relfile, n_rows);
+    let warm = signature.and_then(|s| cache::lookup(key, relfile, s));
     let warm_map = SLOT_DOC.with(|m| m.borrow().get(&key).cloned());
     let hits: Vec<(i64, f32)> = match (warm, warm_map) {
         // Warm cache hit AND we still have the slot->doc map: reuse both.
@@ -626,28 +646,23 @@ fn stage1_candidates(
             if n_tokens == 0 {
                 return Vec::new();
             }
-            // Approximate resident bytes for the cache budget: per-token
-            // packed codes + scale + the slot->doc map (8 B/slot) +
-            // id-map overhead heuristic.
-            let bytes_per_tok = (dim * bit_width as usize) / 8 + 4 + 8 + 64;
-            let total_bytes = bytes_per_tok * n_tokens;
-            let idx_arc = cache::insert(key, idx, total_bytes, relfile, n_rows);
-            SLOT_DOC.with(|m| {
-                // F-1 leak bound (Phase F-2): SLOT_DOC is a process-
-                // local map that the LRU cache cannot evict, so a
-                // backend that queries many distinct corpora (or whose
-                // cache entry was evicted and rebuilt) would otherwise
-                // accumulate one slot->doc Vec per key forever (the
-                // ~28 MB/call growth). We only ever read the entry for
-                // the CURRENT key on the warm path, so drop every other
-                // key before inserting: SLOT_DOC holds at most one
-                // (current corpus) map per backend.
-                let mut mb = m.borrow_mut();
-                mb.clear();
-                mb.insert(key, slot_doc.clone());
-            });
-            let guard = idx_arc.read();
-            search_tokens(&guard, &slot_doc, &q_flat, nq, per_token_k)
+            let hits = search_tokens(&idx, &slot_doc, &q_flat, nq, per_token_k);
+            if let Some(signature) = signature {
+                // Approximate resident bytes for the cache budget: per-token
+                // packed codes + scale + the slot->doc map (8 B/slot) +
+                // id-map overhead heuristic.
+                let bytes_per_tok = (dim * bit_width as usize) / 8 + 4 + 8 + 64;
+                let total_bytes = bytes_per_tok * n_tokens;
+                cache::insert(key, idx, total_bytes, relfile, signature);
+                // The LRU cache cannot evict from SLOT_DOC, so hold only the
+                // latest map: one per corpus would pile up for as long as
+                // the backend lives.
+                SLOT_DOC.with_borrow_mut(|m| {
+                    m.clear();
+                    m.insert(key, slot_doc);
+                });
+            }
+            hits
         }
     };
 
@@ -800,9 +815,7 @@ fn max_sim_dot(q_norm: &[Vec<f32>], doc: &[f32], dim: usize) -> f64 {
 }
 
 /// Fetch the full token arrays for the given candidate doc-ids from
-/// the heap. Returns `(doc_id, flat n_tok*dim buffer)` per doc. Docs
-/// whose tokens have a wrong inner dim or non-finite values are
-/// skipped (defensive; the build path applied the same filter).
+/// the heap. Returns `(doc_id, flat n_tok*dim buffer)` per doc.
 fn fetch_doc_tokens(
     rel: pg_sys::Oid,
     id_col: &str,
@@ -810,181 +823,223 @@ fn fetch_doc_tokens(
     dim: usize,
     candidates: &[i64],
 ) -> Vec<(i64, Vec<f32>)> {
-    if candidates.is_empty() {
-        return Vec::new();
-    }
-    let qualified = qualified_name(rel);
     let id_q = pgrx::spi::quote_identifier(id_col);
-    let tok_q = pgrx::spi::quote_identifier(token_col);
-
-    // Build an IN-list of the candidate ids. They're our own i64s
-    // (no injection risk) but format defensively.
-    let in_list = candidates
-        .iter()
-        .map(|v| v.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-
-    // token_col is a turbovec.vector[]; unnest to one row per token
-    // (doc_id, token::real[]), ordered by doc_id so we can group the
-    // tokens of each doc contiguously in Rust. We add a stable
-    // WITH ORDINALITY tie so token order within a doc is the array
-    // order (determinism).
-    let sql = format!(
-        "SELECT ({id_q})::bigint AS doc_id, \
-                t::turbovec.vector::real[] AS tok \
-         FROM   {qualified}, unnest({tok_q}) WITH ORDINALITY AS u(t, ord) \
-         WHERE  ({id_q}) IN ({in_list}) \
-         ORDER  BY doc_id, u.ord"
-    );
-
-    let mut out: Vec<(i64, Vec<f32>)> = Vec::new();
-    let mut cur_id: Option<i64> = None;
-    let mut cur_flat: Vec<f32> = Vec::new();
-    Spi::connect(|client| {
-        let tup_iter = match client.select(&sql, None, &[]) {
-            Ok(t) => t,
-            Err(e) => error!("turbovec.colbert_search: SPI select failed: {}", e),
-        };
-        for row in tup_iter {
-            let id: Option<i64> = row.get(1).ok().flatten();
-            let tok: Option<Vec<Option<f32>>> = row.get(2).ok().flatten();
-            let (Some(id), Some(tok)) = (id, tok) else {
-                continue;
-            };
-            if tok.len() != dim {
-                continue;
-            }
-            // Doc boundary: flush the previous doc.
-            if cur_id != Some(id) {
-                if let Some(prev) = cur_id.take() {
-                    if !cur_flat.is_empty() {
-                        out.push((prev, std::mem::take(&mut cur_flat)));
-                    }
-                }
-                cur_id = Some(id);
-                cur_flat = Vec::new();
-            }
-            let mut ok = true;
-            for v in &tok {
-                let v = v.unwrap_or(f32::NAN);
-                if !v.is_finite() {
-                    ok = false;
-                    break;
-                }
-                cur_flat.push(v);
-            }
-            if !ok {
-                // Drop this whole doc on a bad token (defensive).
-                cur_flat.clear();
-            }
-        }
-        if let Some(prev) = cur_id.take() {
-            if !cur_flat.is_empty() {
-                out.push((prev, std::mem::take(&mut cur_flat)));
-            }
-        }
-    });
-    out
+    let condition = format!("(d.{id_q}) OPERATOR(pg_catalog.=) ANY ($1)");
+    let args = [candidates.to_vec().into()];
+    read_docs(rel, id_col, token_col, dim, &condition, &args, "1")
 }
 
 /// Pull `(doc_id, flat token buffer)` rows for building the token
-/// index: unnest every doc's token array. Same shape as
-/// `fetch_doc_tokens` but over the whole table.
+/// index: every doc of the table.
 fn collect_token_rows(
     rel: pg_sys::Oid,
     id_col: &str,
     token_col: &str,
     dim: usize,
 ) -> Vec<(i64, Vec<f32>)> {
-    let qualified = qualified_name(rel);
     let id_q = pgrx::spi::quote_identifier(id_col);
-    let tok_q = pgrx::spi::quote_identifier(token_col);
-
-    let sql = format!(
-        "SELECT ({id_q})::bigint AS doc_id, \
-                t::turbovec.vector::real[] AS tok \
-         FROM   {qualified}, unnest({tok_q}) WITH ORDINALITY AS u(t, ord) \
-         WHERE  ({id_q}) IS NOT NULL AND ({tok_q}) IS NOT NULL \
-         ORDER  BY doc_id, u.ord"
-    );
-
-    let mut out: Vec<(i64, Vec<f32>)> = Vec::new();
-    let mut cur_id: Option<i64> = None;
-    let mut cur_flat: Vec<f32> = Vec::new();
-    let mut cur_bad = false;
-    Spi::connect(|client| {
-        let tup_iter = match client.select(&sql, None, &[]) {
-            Ok(t) => t,
-            Err(e) => error!("turbovec.colbert_search: SPI select failed: {}", e),
-        };
-        for row in tup_iter {
-            let id: Option<i64> = row.get(1).ok().flatten();
-            let tok: Option<Vec<Option<f32>>> = row.get(2).ok().flatten();
-            let (Some(id), Some(tok)) = (id, tok) else {
-                continue;
-            };
-            if cur_id != Some(id) {
-                if let Some(prev) = cur_id.take() {
-                    if !cur_bad && !cur_flat.is_empty() {
-                        out.push((prev, std::mem::take(&mut cur_flat)));
-                    }
-                }
-                cur_id = Some(id);
-                cur_flat = Vec::new();
-                cur_bad = false;
-            }
-            if tok.len() != dim {
-                cur_bad = true;
-                continue;
-            }
-            for v in &tok {
-                let v = v.unwrap_or(f32::NAN);
-                if !v.is_finite() {
-                    cur_bad = true;
-                    break;
-                }
-                cur_flat.push(v);
-            }
-        }
-        if let Some(prev) = cur_id.take() {
-            if !cur_bad && !cur_flat.is_empty() {
-                out.push((prev, std::mem::take(&mut cur_flat)));
-            }
-        }
-    });
-    out
+    let condition = format!("(d.{id_q}) IS NOT NULL");
+    read_docs(rel, id_col, token_col, dim, &condition, &[], "1")
 }
 
-/// Resolve the `schema.table` qualified name for an oid, or ERROR.
-fn qualified_name(rel: pg_sys::Oid) -> String {
-    Spi::get_one_with_args(
-        "SELECT format('%I.%I', n.nspname, c.relname) \
-         FROM   pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-         WHERE  c.oid = $1",
-        &[rel.into()],
-    )
-    .ok()
-    .flatten()
-    .unwrap_or_else(|| error!("turbovec.colbert_search: relation oid {:?} not found", rel))
-}
+#[cfg(any(test, feature = "pg_test"))]
+#[pgrx::pg_schema]
+mod tests {
+    #[allow(unused_imports)]
+    use super::*;
 
-/// Heap attnum for a column, or 1 if not found (a valid attnum; the
-/// negated key just won't match anything useful, which is safe).
-fn attnum_for(rel: pg_sys::Oid, col: &str) -> i16 {
-    let v: Option<i32> = Spi::get_one_with_args(
-        "SELECT attnum::int4 FROM pg_attribute \
-         WHERE attrelid = $1 AND attname = $2 AND NOT attisdropped",
-        &[rel.into(), col.into()],
-    )
-    .ok()
-    .flatten();
-    v.unwrap_or(1) as i16
-}
+    /// The ids `colbert_search()` returns for the one-token query
+    /// `[1,0,0,0,0,0,0,0]`, best first.
+    fn colbert_ids(rel: &str, id_col: &str, k: i32, extra: &str) -> Vec<i64> {
+        Spi::connect(|client| {
+            client
+                .select(
+                    &format!(
+                        "SELECT id FROM turbovec.colbert_search('{rel}'::regclass, '{id_col}', \
+                         'tokens', ARRAY['[1,0,0,0,0,0,0,0]']::turbovec.vector[], {k}{extra}) \
+                         ORDER BY score DESC, id"
+                    ),
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .map(|row| row.get::<i64>(1).unwrap().unwrap())
+                .collect()
+        })
+    }
 
-/// Heap row (doc) count for cache invalidation, -1 on failure.
-fn relation_row_count(rel: pg_sys::Oid) -> i64 {
-    let qualified = qualified_name(rel);
-    let sql = format!("SELECT count(*)::int8 FROM {qualified}");
-    Spi::get_one::<i64>(&sql).ok().flatten().unwrap_or(-1)
+    /// Three docs at increasing angles from the query of [`colbert_ids`].
+    fn three_docs(table: &str) {
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id bigint, legacy_id bigint, lang text, views int, note int, \
+               tokens turbovec.vector[]) WITH (fillfactor = 50); \
+             INSERT INTO {table} VALUES \
+               (1, 101, 'de', 0, 0, ARRAY['[1,0,0,0,0,0,0,0]','[0,0,1,0,0,0,0,0]']::turbovec.vector[]), \
+               (2, 102, 'en', 0, 0, ARRAY['[0.6,0.8,0,0,0,0,0,0]']::turbovec.vector[]), \
+               (3, 103, 'en', 0, 0, ARRAY['[0,1,0,0,0,0,0,0]']::turbovec.vector[])"
+        ))
+        .unwrap();
+    }
+
+    fn index_docs(table: &str, predicate: &str) {
+        Spi::run(&format!(
+            "CREATE INDEX {table}_i ON {table} \
+             USING turbovec (tokens turbovec.vec_colbert_ops) {predicate}"
+        ))
+        .unwrap();
+    }
+
+    /// Without a ColBERT index: the cached token index follows the id column
+    /// and an UPDATE that leaves the row count alone.
+    #[pg_test]
+    fn colbert_fallback_cache_is_not_stale() {
+        three_docs("cc_stale");
+        assert_eq!(colbert_ids("cc_stale", "id", 3, ""), [1, 2, 3]);
+        assert_eq!(colbert_ids("cc_stale", "legacy_id", 3, ""), [101, 102, 103]);
+        Spi::run(
+            "UPDATE cc_stale SET tokens = ARRAY['[0,0,0,1,0,0,0,0]']::turbovec.vector[] WHERE id = 1; \
+             UPDATE cc_stale SET tokens = ARRAY['[1,0,0,0,0,0,0,0]']::turbovec.vector[] WHERE id = 3",
+        )
+        .unwrap();
+        assert_eq!(colbert_ids("cc_stale", "id", 1, ", per_token_k => 1"), [3]);
+    }
+
+    /// A HOT update leaves the index pointing at the root of the chain.  (An
+    /// UPDATE that were not HOT would insert into the ColBERT index.)
+    #[pg_test]
+    fn colbert_finds_hot_updated_docs() {
+        three_docs("cc_hot");
+        index_docs("cc_hot", "");
+        assert_eq!(colbert_ids("cc_hot", "id", 3, ""), [1, 2, 3]);
+        Spi::run("UPDATE cc_hot SET views = views + 1 WHERE id = 1").unwrap();
+        Spi::run("UPDATE cc_hot SET views = views + 1 WHERE id = 1").unwrap();
+        let moved: Option<bool> =
+            Spi::get_one("SELECT ctid <> '(0,1)' FROM cc_hot WHERE id = 1").unwrap();
+        assert_eq!(moved, Some(true), "the UPDATE must have made a new version");
+        assert_eq!(colbert_ids("cc_hot", "id", 3, ""), [1, 2, 3]);
+        Spi::run("DELETE FROM cc_hot WHERE id = 1").unwrap();
+        assert_eq!(colbert_ids("cc_hot", "id", 3, ""), [2, 3]);
+    }
+
+    /// A partial index lacks the docs outside its predicate.
+    #[pg_test]
+    fn colbert_skips_a_partial_index() {
+        three_docs("cc_part");
+        index_docs("cc_part", "WHERE lang = 'en'");
+        assert_eq!(colbert_ids("cc_part", "id", 3, ""), [1, 2, 3]);
+    }
+
+    /// An invalid index (a CREATE INDEX CONCURRENTLY that failed) may lack
+    /// any doc; here, one added while the index was not ready for inserts.
+    #[pg_test]
+    fn colbert_skips_an_invalid_index() {
+        three_docs("cc_inval");
+        index_docs("cc_inval", "");
+        Spi::run(
+            "UPDATE pg_index SET indisvalid = false, indisready = false \
+               WHERE indexrelid = 'cc_inval_i'::regclass; \
+             INSERT INTO cc_inval VALUES \
+               (4, 104, 'fr', 0, 0, ARRAY['[1,0,0,0,0,0,0,0]']::turbovec.vector[])",
+        )
+        .unwrap();
+        assert_eq!(colbert_ids("cc_inval", "id", 4, ""), [1, 4, 2, 3]);
+    }
+
+    /// A partitioned table's own index has no storage to read.
+    #[pg_test]
+    fn colbert_searches_a_partitioned_table() {
+        Spi::run(
+            "CREATE TABLE cc_parent (id bigint, tokens turbovec.vector[]) PARTITION BY LIST (id); \
+             CREATE TABLE cc_parent_1 PARTITION OF cc_parent FOR VALUES IN (1); \
+             CREATE TABLE cc_parent_2 PARTITION OF cc_parent FOR VALUES IN (2); \
+             INSERT INTO cc_parent VALUES \
+               (1, ARRAY['[1,0,0,0,0,0,0,0]']::turbovec.vector[]), \
+               (2, ARRAY['[0.6,0.8,0,0,0,0,0,0]']::turbovec.vector[])",
+        )
+        .unwrap();
+        index_docs("cc_parent", "");
+        assert_eq!(colbert_ids("cc_parent", "id", 2, ""), [1, 2]);
+    }
+
+    /// The caller's column names cannot clash with the names in our SQL.
+    #[pg_test]
+    fn colbert_allows_any_column_name() {
+        three_docs("cc_names");
+        Spi::run(
+            "ALTER TABLE cc_names RENAME views TO t; ALTER TABLE cc_names RENAME note TO ord; \
+             ALTER TABLE cc_names ADD token int, ADD d int, ADD u int",
+        )
+        .unwrap();
+        assert_eq!(colbert_ids("cc_names", "id", 3, ""), [1, 2, 3]);
+        index_docs("cc_names", "");
+        assert_eq!(colbert_ids("cc_names", "id", 3, ""), [1, 2, 3]);
+    }
+
+    /// The index covers the table alone, not the tables that inherit from it.
+    #[pg_test]
+    fn colbert_searches_inheritance_children() {
+        three_docs("cc_inh");
+        index_docs("cc_inh", "");
+        Spi::run(
+            "CREATE TABLE cc_inh_child () INHERITS (cc_inh); \
+             INSERT INTO cc_inh_child VALUES \
+               (4, 104, 'fr', 0, 0, ARRAY['[0.8,0.6,0,0,0,0,0,0]']::turbovec.vector[])",
+        )
+        .unwrap();
+        assert_eq!(colbert_ids("cc_inh", "id", 4, ""), [1, 4, 2, 3]);
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "per_token_k must be between 1 and 100000 (got 2147483647)")]
+    fn colbert_rejects_a_huge_per_token_k() {
+        three_docs("cc_ptk");
+        colbert_ids("cc_ptk", "id", 3, ", per_token_k => 2147483647");
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "candidate_n must be between 1 and 100000 (got 2147483647)")]
+    fn colbert_rejects_a_huge_candidate_n() {
+        three_docs("cc_cand");
+        colbert_ids("cc_cand", "id", 3, ", candidate_n => 2147483647");
+    }
+
+    /// Search as the owner, so that the index is cached, then as a role that
+    /// may not read the table.
+    fn search_without_privileges(table: &str) {
+        assert_eq!(colbert_ids(table, "id", 3, ""), [1, 2, 3]);
+        Spi::run(&format!(
+            "CREATE ROLE {table}_role; GRANT USAGE ON SCHEMA turbovec TO {table}_role; \
+             SET ROLE {table}_role"
+        ))
+        .unwrap();
+        colbert_ids(table, "id", 3, "");
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "permission denied for table cc_priv")]
+    fn warm_colbert_fallback_needs_select() {
+        three_docs("cc_priv");
+        search_without_privileges("cc_priv");
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "permission denied for table cc_priv_ix")]
+    fn warm_colbert_index_needs_select() {
+        three_docs("cc_priv_ix");
+        index_docs("cc_priv_ix", "");
+        search_without_privileges("cc_priv_ix");
+    }
+
+    /// Nothing `colbert_search()` runs may resolve through the caller's
+    /// search_path, with an index or without.
+    #[pg_test]
+    fn colbert_ignores_shadowing_objects() {
+        three_docs("cc_evil");
+        three_docs("cc_evil_ix");
+        index_docs("cc_evil_ix", "");
+        crate::relation::shadow_everything();
+        assert_eq!(colbert_ids("public.cc_evil", "id", 3, ""), [1, 2, 3]);
+        assert_eq!(colbert_ids("public.cc_evil", "id", 3, ""), [1, 2, 3]);
+        assert_eq!(colbert_ids("public.cc_evil_ix", "id", 3, ""), [1, 2, 3]);
+    }
 }

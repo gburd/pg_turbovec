@@ -178,7 +178,8 @@ recall/latency win over this F-1 path (see
 
 **Tuning.** `per_token_k` (stage-1 hits per query token) and
 `candidate_n` (max docs into stage 2) trade recall for work; under
-heavy token quantization (2–3 bit) raise `per_token_k`. `bit_width`
+heavy token quantization (2–3 bit) raise `per_token_k`. Both accept 1 to
+100000. `bit_width`
 4 is the safe default for 128-d ColBERT tokens. The crossover where
 `colbert_search` beats the pooled-vector pattern is **workload-
 dependent** (it wins on entity / rare-term / long-doc queries where

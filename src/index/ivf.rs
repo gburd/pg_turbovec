@@ -1364,9 +1364,6 @@ fn train_kmeans_iters_cancellable(
     let mut prev_centroids = vec![0.0f32; lists * dim];
     let mut iters_run = 0usize;
     for _iter in 0..KMEANS_ITERS {
-        if should_stop() {
-            return None;
-        }
         let __t_iter = std::time::Instant::now();
         iters_run += 1;
         // Snapshot centroids to measure end-of-iteration movement.
@@ -1386,6 +1383,9 @@ fn train_kmeans_iters_cancellable(
         // `cross` sizing note above).
         let mut row0 = 0usize;
         while row0 < n_sample {
+            if should_stop() {
+                return None;
+            }
             let rows = cross_rows.min(n_sample - row0);
             gemm_lloyd_assign(
                 &sample[row0 * dim..(row0 + rows) * dim],

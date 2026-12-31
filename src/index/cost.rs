@@ -95,6 +95,61 @@ unsafe fn filter_key_selectivity(
     Some(sel.clamp(0.0, 1.0))
 }
 
+/// Give the ordered path its array conditions (`col = ANY (...)`) on the
+/// filter column.
+///
+/// Before PostgreSQL 17 the planner assumes that an array condition on any
+/// column but the first makes an index scan return rows out of order, which
+/// is true of a btree, so it leaves the condition out of the ordered path.
+/// This index sorts whatever it finds.  The conditions tested here are those
+/// of `match_saopclause_to_indexcol()` in indxpath.c.
+///
+/// # Safety
+/// `path` is the path being costed.
+#[cfg(any(feature = "pg13", feature = "pg14", feature = "pg15", feature = "pg16"))]
+unsafe fn add_array_clauses(path: *mut pg_sys::IndexPath) {
+    let index = (*path).indexinfo;
+    if (*index).nkeycolumns < 2 {
+        return;
+    }
+    let opfamily = *(*index).opfamily.add(1);
+    let collation = *(*index).indexcollations.add(1);
+    let present = pg_sys::get_quals_from_indexclauses((*path).indexclauses);
+    // Other paths share the list, so extend a copy.
+    let mut clauses = pg_sys::list_copy((*path).indexclauses);
+    for i in 0..pg_sys::list_length((*index).indrestrictinfo) {
+        let rinfo = pg_sys::list_nth((*index).indrestrictinfo, i) as *mut pg_sys::RestrictInfo;
+        let node = (*rinfo).clause as *mut pg_sys::Node;
+        if (*node).type_ != pg_sys::NodeTag::T_ScalarArrayOpExpr
+            || (*rinfo).pseudoconstant
+            || !pg_sys::restriction_is_securely_promotable(rinfo, (*index).rel)
+            || pg_sys::list_member_ptr(present, rinfo.cast())
+        {
+            continue;
+        }
+        let saop = node as *mut pg_sys::ScalarArrayOpExpr;
+        let column = pg_sys::list_nth((*saop).args, 0) as *mut pg_sys::Node;
+        let array = pg_sys::list_nth((*saop).args, 1) as *mut pg_sys::Node;
+        if !(*saop).useOr
+            || !pg_sys::match_index_to_operand(column, 1, index)
+            || pg_sys::contain_var_clause(array)
+            || pg_sys::contain_volatile_functions(array)
+            || !pg_sys::op_in_opfamily((*saop).opno, opfamily)
+            || (collation != pg_sys::InvalidOid && collation != (*saop).inputcollid)
+        {
+            continue;
+        }
+        let clause =
+            pg_sys::palloc0(std::mem::size_of::<pg_sys::IndexClause>()) as *mut pg_sys::IndexClause;
+        (*clause).type_ = pg_sys::NodeTag::T_IndexClause;
+        (*clause).rinfo = rinfo;
+        (*clause).indexquals = pg_sys::lappend(std::ptr::null_mut(), rinfo.cast());
+        (*clause).indexcol = 1;
+        clauses = pg_sys::lappend(clauses, clause.cast());
+    }
+    (*path).indexclauses = clauses;
+}
+
 #[pgrx::pg_guard]
 pub(crate) unsafe extern "C-unwind" fn amcostestimate(
     root: *mut pg_sys::PlannerInfo,
@@ -106,6 +161,11 @@ pub(crate) unsafe extern "C-unwind" fn amcostestimate(
     index_correlation: *mut f64,
     index_pages: *mut f64,
 ) {
+    #[cfg(any(feature = "pg13", feature = "pg14", feature = "pg15", feature = "pg16"))]
+    if !path.is_null() && !(*path).indexinfo.is_null() && !(*path).indexorderbys.is_null() {
+        add_array_clauses(path);
+    }
+
     // Pull the index oid from the IndexPath.
     let indexrelid: Option<pg_sys::Oid> = if !path.is_null() {
         let info = (*path).indexinfo;
@@ -184,7 +244,7 @@ pub(crate) unsafe extern "C-unwind" fn amcostestimate(
     // ever demonstrably misleads the planner, read the directory here.
     let scored_vectors = scored_vectors(n_vectors, lists, crate::guc::PROBES.get());
 
-    // v2.17.0 filter column: a `col = v` index clause narrows the kernel to
+    // v2.17.0 filter column: a condition on it narrows the kernel to
     // the matching rows (`filter.rs`, `scan.rs::filtered_search_shape`).
     // Flat scores only those; IVF widens its probes by 1/selectivity so it
     // scores about the same count as unfiltered, capped at the matches.

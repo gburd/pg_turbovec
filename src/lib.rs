@@ -864,7 +864,6 @@ mod tests {
                 bit_width: bit_width as i32,
                 dim: dim as i32,
                 n_vectors: meta.n_vectors as i64,
-                version: meta.am_version as i32,
                 live_ids: idx.slot_to_id().to_vec(),
                 touched_ids: Vec::new(),
                 touched_subxacts: Vec::new(),
@@ -887,7 +886,6 @@ mod tests {
             state.touched_ids.push(new_id);
             state.touched_subxacts.push(1);
             state.n_vectors += 1;
-            state.version += 1;
         }
         assert_eq!(idx.slot_to_id().len(), 16 + 128);
         assert_eq!(state.n_vectors as usize, 16 + 128);
@@ -984,7 +982,6 @@ mod tests {
                 bit_width: 4,
                 dim: DIM as i32,
                 n_vectors: m.n_vectors as i64,
-                version: m.am_version as i32,
                 live_ids: idx.slot_to_id().to_vec(),
                 touched_ids: Vec::new(),
                 touched_subxacts: Vec::new(),
@@ -1010,7 +1007,6 @@ mod tests {
                 p.touched_subxacts.push(1);
                 p.live_ids.push(id);
                 p.n_vectors += 1;
-                p.version += 1;
             }));
             let d = cache::drain_dirty()
                 .into_iter()
@@ -1132,6 +1128,34 @@ mod tests {
         );
     }
 
+    /// A scan that ends in an error never reaches `amendscan`; its state must
+    /// be freed with the scan's memory context.
+    #[pg_test]
+    fn failed_scan_releases_cached_index_handle() {
+        use_turbovec();
+        filter_make_corpus("t_err");
+        Spi::run("CREATE INDEX t_err_idx ON t_err USING turbovec (emb vec_cosine_ops)").unwrap();
+        Spi::run("SET enable_seqscan = off").unwrap();
+        let oid = Spi::get_one::<pg_sys::Oid>("SELECT 't_err_idx'::regclass::oid")
+            .unwrap()
+            .expect("oid");
+        crate::cache::invalidate_all();
+        Spi::run(
+            "DO $$ BEGIN \
+               FOR i IN 1..5 LOOP \
+                 BEGIN \
+                   PERFORM 1 / (id - id) FROM t_err \
+                     ORDER BY emb <=> (SELECT emb FROM t_err WHERE id = 7) LIMIT 10; \
+                   RAISE EXCEPTION 'the scan did not fail'; \
+                 EXCEPTION WHEN division_by_zero THEN NULL; \
+                 END; \
+               END LOOP; \
+             END $$",
+        )
+        .unwrap();
+        assert_eq!(crate::cache::am_entry_strong_count(oid), Some(1));
+    }
+
     /// turbovec 1.1 adoption guard: the TurboQuant persist path must stay
     /// byte-exact when the inner index is in 1.1's staged-search "planes"
     /// cache layout. 1.1 builds that layout at >= 32,768 vectors on hosts
@@ -1211,7 +1235,6 @@ mod tests {
                 bit_width: bw as i32,
                 dim: DIM as i32,
                 n_vectors: m0.n_vectors as i64,
-                version: m0.am_version as i32,
                 live_ids: idx.slot_to_id().to_vec(),
                 touched_ids: Vec::new(),
                 touched_subxacts: Vec::new(),
@@ -1245,7 +1268,6 @@ mod tests {
             }
             state.live_ids = idx.slot_to_id().to_vec();
             state.n_vectors = state.live_ids.len() as i64;
-            state.version += 1;
             // Same-calibration reference encoder for the appended rows.
             let mut fresh =
                 IdMapIndex::from_id_map_parts(bw, DIM, 0, vec![], vec![], vec![], sh, sc)
@@ -1397,7 +1419,6 @@ mod tests {
                 bit_width: meta.bit_width as i32,
                 dim: dim as i32,
                 n_vectors: meta.n_vectors as i64,
-                version: meta.am_version as i32,
                 live_ids: idx.slot_to_id().to_vec(),
                 touched_ids: Vec::new(),
                 touched_subxacts: Vec::new(),
@@ -1408,7 +1429,6 @@ mod tests {
             state.touched_ids.push(new_id);
             state.touched_subxacts.push(1);
             state.n_vectors += 1;
-            state.version += 1;
             pg_sys::index_close(rel, pg_sys::AccessShareLock as i32);
             (idx, state)
         };
@@ -1416,11 +1436,6 @@ mod tests {
         let base = on_disk_version();
         let (idx_a, state_a) = load_writer(1001);
         let (idx_b, state_b) = load_writer(1002);
-        assert_eq!(
-            state_a.version, state_b.version,
-            "precondition: both overlapping writers computed the same version"
-        );
-
         unsafe { crate::xact::flush_to_relfile_for_test(indexrelid, &idx_a, &state_a) };
         let after_a = on_disk_version();
         unsafe { crate::xact::flush_to_relfile_for_test(indexrelid, &idx_b, &state_b) };
@@ -1504,7 +1519,6 @@ mod tests {
                 bit_width: meta.bit_width as i32,
                 dim: meta.dim as i32,
                 n_vectors: meta.n_vectors as i64,
-                version: meta.am_version as i32,
                 live_ids: idx.slot_to_id().to_vec(),
                 touched_ids: Vec::new(),
                 touched_subxacts: Vec::new(),
@@ -1517,7 +1531,7 @@ mod tests {
                 dim: meta.dim,
             };
             pg_sys::index_close(rel, pg_sys::AccessShareLock as i32);
-            (key, relfile_node, idx, state)
+            (key, relfile_node, idx, state, meta.am_version as i64)
         };
         let vec_for = |id: u64, dim: usize| -> Vec<f32> {
             (0..dim).map(|j| (id as f32) + j as f32).collect()
@@ -1530,10 +1544,9 @@ mod tests {
             (m.am_version, ids)
         };
 
-        // W: loads V, installs its entry, inserts 2 rows (proposes V+2), stays open.
-        let (key, rfn, w_idx, w_state) = load();
+        // W: loads V, installs its entry, inserts 2 rows, stays open.
+        let (key, rfn, w_idx, w_state, base_version) = load();
         let dim = w_state.dim as usize;
-        let base_version = w_state.version as i64;
         let w_arc = cache::am_install(key, w_idx, 1 << 20, rfn, base_version, w_state);
         assert!(
             cache::scan_lookup(key, rfn, base_version).is_some(),
@@ -1549,12 +1562,11 @@ mod tests {
                 p.touched_subxacts.push(1);
                 p.live_ids.push(id);
                 p.n_vectors += 1;
-                p.version += 1;
             }));
         }
 
         // X: another backend's transaction, 1 row, commits first (V+1).
-        let (_, _, mut x_idx, mut x_state) = load();
+        let (_, _, mut x_idx, mut x_state, _) = load();
         x_idx
             .add_with_ids(&vec_for(3001, dim), &[3001])
             .expect("add");
@@ -1562,7 +1574,6 @@ mod tests {
         x_state.touched_ids.push(3001);
         x_state.touched_subxacts.push(1);
         x_state.n_vectors += 1;
-        x_state.version += 1;
         unsafe { crate::xact::flush_to_relfile_for_test(oid, &x_idx, &x_state) };
 
         // W commits, exactly as xact.rs's PreCommit does: flush, then clear_dirty.
@@ -1668,7 +1679,6 @@ mod tests {
                 bit_width: 4,
                 dim: DIM as i32,
                 n_vectors: m.n_vectors as i64,
-                version: m.am_version as i32,
                 live_ids: idx.slot_to_id().to_vec(),
                 touched_ids: Vec::new(),
                 touched_subxacts: Vec::new(),
@@ -1693,7 +1703,6 @@ mod tests {
             p.touched_subxacts.push(1);
             p.live_ids.push(9001);
             p.n_vectors += 1;
-            p.version += 1;
         }));
 
         // Look the DIRTY entry up with a different relfilenode, as the next
@@ -1782,7 +1791,6 @@ mod tests {
                 bit_width: meta.bit_width as i32,
                 dim: dim as i32,
                 n_vectors: meta.n_vectors as i64,
-                version: meta.am_version as i32,
                 live_ids: idx.slot_to_id().to_vec(),
                 touched_ids: Vec::new(),
                 touched_subxacts: Vec::new(),
@@ -1793,7 +1801,6 @@ mod tests {
             state.touched_ids.push(1001);
             state.touched_subxacts.push(1);
             state.n_vectors += 1;
-            state.version += 1;
             pg_sys::index_close(rel, pg_sys::AccessShareLock as i32);
             (idx, state)
         };
@@ -1882,7 +1889,6 @@ mod tests {
                 bit_width: meta.bit_width as i32,
                 dim: meta.dim as i32,
                 n_vectors: meta.n_vectors as i64 + 1,
-                version: meta.am_version as i32,
                 live_ids: idx.slot_to_id().to_vec(),
                 touched_ids: Vec::new(),
                 touched_subxacts: Vec::new(),
@@ -2111,7 +2117,6 @@ mod tests {
                 bit_width: bit_width as i32,
                 dim: dim as i32,
                 n_vectors: meta.n_vectors as i64,
-                version: meta.am_version as i32,
                 live_ids: idx.slot_to_id().to_vec(),
                 touched_ids: Vec::new(),
                 touched_subxacts: Vec::new(),
@@ -6888,7 +6893,7 @@ mod tests {
         }));
         unsafe {
             let rel = pg_sys::index_open(oid, pg_sys::RowExclusiveLock as i32);
-            let (mut other, n, ver) = crate::index::insert::load_mutable_from_disk(rel, 4, 32);
+            let (mut other, n, _) = crate::index::insert::load_mutable_from_disk(rel, 4, 32);
             pg_sys::index_close(rel, pg_sys::RowExclusiveLock as i32);
             let v: Vec<f32> = Spi::get_one::<Vec<f32>>(
                 "SELECT array(SELECT cos(1002 * 0.11 + s)::float4 FROM generate_series(1, 32) s)",
@@ -6902,7 +6907,6 @@ mod tests {
                 bit_width: 4,
                 dim: 32,
                 n_vectors: n + 1,
-                version: ver + 1,
                 live_ids: other.slot_to_id().to_vec(),
                 touched_ids: vec![tid],
                 touched_subxacts: vec![1],
@@ -6979,7 +6983,6 @@ mod tests {
                 bit_width: 4,
                 dim: 32,
                 n_vectors: n,
-                version: ver,
                 live_ids: idx.slot_to_id().to_vec(),
                 touched_ids: Vec::new(),
                 touched_subxacts: Vec::new(),
@@ -7024,7 +7027,6 @@ mod tests {
                     p.live_ids.push(id);
                     p.n_vectors += 1;
                 }
-                p.version += 1;
             }));
             replaced
         };
@@ -8480,7 +8482,7 @@ mod tests {
             "2.8.2", "2.8.3", "2.8.4", "2.9.0", "2.10.0", "2.10.1", "2.10.2", "2.10.3", "2.11.0",
             "2.12.0", "2.12.1", "2.13.0", "2.14.0", "2.14.1", "2.15.0", "2.15.1", "2.15.2",
             "2.16.0", "2.16.1", "2.16.2", "2.16.3", "2.16.4", "2.17.0", "2.17.1", "2.17.2",
-            "2.18.0",
+            "2.18.0", "2.19.0",
         ];
         let expected_owned: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
         // Say WHICH versions differ, not just that they do. This assertion has
@@ -11987,7 +11989,6 @@ mod tests {
                 bit_width: meta.bit_width as i32,
                 dim: dim as i32,
                 n_vectors: meta.n_vectors as i64,
-                version: meta.am_version as i32,
                 live_ids: idx.slot_to_id().to_vec(),
                 touched_ids: Vec::new(),
                 touched_subxacts: Vec::new(),
@@ -11999,7 +12000,6 @@ mod tests {
             state.touched_ids.push(new_id);
             state.touched_subxacts.push(1);
             state.n_vectors += 1;
-            state.version += 1;
             let rfn = crate::cache::relfilenode_from_relation(rel);
             let key = crate::cache::CacheKey {
                 rel_oid: indexrelid,
@@ -12008,7 +12008,7 @@ mod tests {
                 dim: meta.dim,
             };
             pg_sys::index_close(rel, pg_sys::AccessShareLock as i32);
-            let base = state.version as i64 - 1;
+            let base = meta.am_version as i64;
             crate::cache::am_install(key, idx, 1 << 20, rfn, base, state);
             assert!(crate::cache::am_mark_dirty(key, |_| {}));
             let d = crate::cache::drain_dirty()
@@ -12123,7 +12123,6 @@ mod tests {
                 bit_width: meta.bit_width as i32,
                 dim: dim as i32,
                 n_vectors: meta.n_vectors as i64,
-                version: meta.am_version as i32,
                 live_ids: idx.slot_to_id().to_vec(),
                 touched_ids: Vec::new(),
                 touched_subxacts: Vec::new(),
@@ -12135,7 +12134,6 @@ mod tests {
             state.touched_ids.push(new_id);
             state.touched_subxacts.push(1);
             state.n_vectors += 1;
-            state.version += 1;
             pg_sys::index_close(rel, pg_sys::AccessShareLock as i32);
             crate::xact::flush_to_relfile_for_test(indexrelid, &idx, &state);
         }
@@ -12392,7 +12390,6 @@ mod tests {
                 bit_width: meta.bit_width as i32,
                 dim: meta.dim as i32,
                 n_vectors: meta.n_vectors as i64,
-                version: meta.am_version as i32,
                 live_ids: idx.slot_to_id().to_vec(),
                 touched_ids: Vec::new(),
                 touched_subxacts: Vec::new(),
@@ -12407,7 +12404,6 @@ mod tests {
                 state.touched_ids.push(g);
                 state.touched_subxacts.push(1);
                 state.n_vectors += 1;
-                state.version += 1;
             }
             pg_sys::index_close(rel, pg_sys::AccessShareLock as i32);
             (idx, state)
@@ -12548,7 +12544,6 @@ mod tests {
                 bit_width: meta.bit_width as i32,
                 dim: meta.dim as i32,
                 n_vectors: meta.n_vectors as i64,
-                version: meta.am_version as i32,
                 live_ids: idx.slot_to_id().to_vec(),
                 touched_ids: Vec::new(),
                 touched_subxacts: Vec::new(),
@@ -12562,7 +12557,6 @@ mod tests {
                 state.touched_ids.push(g);
                 state.touched_subxacts.push(1);
                 state.n_vectors += 1;
-                state.version += 1;
             }
             pg_sys::index_close(rel, pg_sys::AccessShareLock as i32);
             (idx, state)
@@ -12967,7 +12961,6 @@ mod tests {
                 bit_width: meta.bit_width as i32,
                 dim: meta.dim as i32,
                 n_vectors: meta.n_vectors as i64,
-                version: meta.am_version as i32,
                 live_ids: idx.slot_to_id().to_vec(),
                 touched_ids: Vec::new(),
                 touched_subxacts: Vec::new(),

@@ -152,7 +152,6 @@ unsafe fn aminsert_relfile(
                 bit_width,
                 dim: dim as i32,
                 n_vectors: n_vectors_existing,
-                version: version_existing,
                 live_ids,
                 touched_ids: Vec::new(),
                 touched_subxacts: Vec::new(),
@@ -225,7 +224,6 @@ unsafe fn aminsert_relfile(
             p.live_ids.push(id);
             p.n_vectors += 1;
         }
-        p.version += 1;
     });
     if !updated {
         error!("turbovec aminsert: cache entry vanished between install and mark_dirty");
@@ -248,7 +246,7 @@ pub(crate) unsafe fn load_mutable_from_disk(
     index_relation: pg_sys::Relation,
     bit_width: i32,
     dim: usize,
-) -> (IdMapIndex, i64, i32) {
+) -> (IdMapIndex, i64, u32) {
     match relfile::read_meta(index_relation) {
         Some(meta) if meta.n_vectors > 0 => {
             // v1.29.1 corruption fix: read meta + chains
@@ -293,7 +291,7 @@ pub(crate) unsafe fn load_mutable_from_disk(
                         IdMapIndex::new(meta.dim as usize, meta.bit_width as usize)
                             .expect("turbovec aminsert: invalid (dim, bit_width)"),
                         0,
-                        meta.am_version as i32,
+                        meta.am_version,
                     );
                 }
                 if live.len() < ids.len() {
@@ -370,7 +368,7 @@ pub(crate) unsafe fn load_mutable_from_disk(
                     }
                     error!("turbovec aminsert: corrupt relfile pages: {}", e)
                 });
-            (idx, n_rows as i64, meta.am_version as i32)
+            (idx, n_rows as i64, meta.am_version)
         }
         // An empty index (never filled, or emptied by VACUUM).  Keep the
         // meta page's version: it is the freshness label a scan compares.
@@ -378,7 +376,7 @@ pub(crate) unsafe fn load_mutable_from_disk(
             IdMapIndex::new(dim, bit_width as usize)
                 .expect("turbovec aminsert: invalid (dim, bit_width) for IdMapIndex::new"),
             0,
-            empty.map_or(0, |m| m.am_version as i32),
+            empty.map_or(0, |m| m.am_version),
         ),
     }
 }
@@ -560,7 +558,7 @@ unsafe fn insert_bq_row(index_relation: pg_sys::Relation, value: Vector, id: u64
         &codes,
         &ids,
         &mean,
-        meta.am_version + 1,
+        relfile::next_am_version(Some(meta.am_version)),
         // No cell metadata: an APPENDED slot is not in any cell, so the
         // directory can no longer partition the slots. See the doc above.
         // (Even a pure in-place overwrite takes this path: a code change

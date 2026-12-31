@@ -79,8 +79,9 @@ unsafe fn make_routine() -> *mut pg_sys::IndexAmRoutine {
 
     (*routine).type_ = pg_sys::NodeTag::T_IndexAmRoutine;
     // Strategy 1 is the order-by operator on the vector column and the
-    // equality operator on the optional filter column (`filter.rs`).
-    (*routine).amstrategies = 1;
+    // equality operator on the optional filter column (`filter.rs`), whose
+    // range operators are 2 to 5.
+    (*routine).amstrategies = 5;
     (*routine).amsupport = SUPPORT_FN_COUNT;
     (*routine).amoptsprocnum = 0;
 
@@ -90,10 +91,11 @@ unsafe fn make_routine() -> *mut pg_sys::IndexAmRoutine {
     (*routine).amcanbackward = false;
     (*routine).amcanunique = false;
     // A second key column is the optional filter column (`filter.rs`):
-    // the planner then hands `col = v` to the scan as a key.
+    // the planner then hands the conditions on it to the scan as keys.
     (*routine).amcanmulticol = true;
     (*routine).amoptionalkey = true;
-    (*routine).amsearcharray = false;
+    // The filter column's btree looks arrays up.
+    (*routine).amsearcharray = true;
     (*routine).amsearchnulls = false;
     (*routine).amstorage = true;
     (*routine).amclusterable = false;
@@ -249,8 +251,8 @@ extension_sql!(
             FUNCTION 1 max_sim(vector[], vector[]);
 
     -- v2.17.0: filter-column opclasses.  A turbovec index may name one
-    -- plain column after the vector column; `col = v` then reaches the
-    -- scan as a key and narrows the vector search (src/index/filter.rs).
+    -- plain column after the vector column; a condition on it then reaches
+    -- the scan as a key and narrows the vector search (src/index/filter.rs).
     -- The value is not stored in the index: it is looked up in a btree on
     -- the column.  Function 1 is the btree comparison proc, only to fill
     -- the AM's single support slot; the scan never calls it.  The integer
@@ -292,6 +294,81 @@ extension_sql!(
         DEFAULT FOR TYPE date USING turbovec AS
             OPERATOR 1 = (date, date),
             FUNCTION 1 date_cmp(date, date);
+
+    -- v2.19.0: range conditions, and the timestamp types.
+    ALTER OPERATOR FAMILY filter_integer_ops USING turbovec ADD
+        OPERATOR 2 < (int2, int2),
+        OPERATOR 2 < (int2, int4),
+        OPERATOR 2 < (int2, int8),
+        OPERATOR 2 < (int4, int2),
+        OPERATOR 2 < (int4, int4),
+        OPERATOR 2 < (int4, int8),
+        OPERATOR 2 < (int8, int2),
+        OPERATOR 2 < (int8, int4),
+        OPERATOR 2 < (int8, int8),
+        OPERATOR 3 <= (int2, int2),
+        OPERATOR 3 <= (int2, int4),
+        OPERATOR 3 <= (int2, int8),
+        OPERATOR 3 <= (int4, int2),
+        OPERATOR 3 <= (int4, int4),
+        OPERATOR 3 <= (int4, int8),
+        OPERATOR 3 <= (int8, int2),
+        OPERATOR 3 <= (int8, int4),
+        OPERATOR 3 <= (int8, int8),
+        OPERATOR 4 >= (int2, int2),
+        OPERATOR 4 >= (int2, int4),
+        OPERATOR 4 >= (int2, int8),
+        OPERATOR 4 >= (int4, int2),
+        OPERATOR 4 >= (int4, int4),
+        OPERATOR 4 >= (int4, int8),
+        OPERATOR 4 >= (int8, int2),
+        OPERATOR 4 >= (int8, int4),
+        OPERATOR 4 >= (int8, int8),
+        OPERATOR 5 > (int2, int2),
+        OPERATOR 5 > (int2, int4),
+        OPERATOR 5 > (int2, int8),
+        OPERATOR 5 > (int4, int2),
+        OPERATOR 5 > (int4, int4),
+        OPERATOR 5 > (int4, int8),
+        OPERATOR 5 > (int8, int2),
+        OPERATOR 5 > (int8, int4),
+        OPERATOR 5 > (int8, int8);
+    ALTER OPERATOR FAMILY filter_text_ops USING turbovec ADD
+        OPERATOR 2 < (text, text),
+        OPERATOR 3 <= (text, text),
+        OPERATOR 4 >= (text, text),
+        OPERATOR 5 > (text, text);
+    ALTER OPERATOR FAMILY filter_uuid_ops USING turbovec ADD
+        OPERATOR 2 < (uuid, uuid),
+        OPERATOR 3 <= (uuid, uuid),
+        OPERATOR 4 >= (uuid, uuid),
+        OPERATOR 5 > (uuid, uuid);
+    ALTER OPERATOR FAMILY filter_bool_ops USING turbovec ADD
+        OPERATOR 2 < (bool, bool),
+        OPERATOR 3 <= (bool, bool),
+        OPERATOR 4 >= (bool, bool),
+        OPERATOR 5 > (bool, bool);
+    ALTER OPERATOR FAMILY filter_date_ops USING turbovec ADD
+        OPERATOR 2 < (date, date),
+        OPERATOR 3 <= (date, date),
+        OPERATOR 4 >= (date, date),
+        OPERATOR 5 > (date, date);
+    CREATE OPERATOR CLASS filter_timestamptz_ops
+        DEFAULT FOR TYPE timestamptz USING turbovec AS
+            OPERATOR 1 = (timestamptz, timestamptz),
+            OPERATOR 2 < (timestamptz, timestamptz),
+            OPERATOR 3 <= (timestamptz, timestamptz),
+            OPERATOR 4 >= (timestamptz, timestamptz),
+            OPERATOR 5 > (timestamptz, timestamptz),
+            FUNCTION 1 timestamptz_cmp(timestamptz, timestamptz);
+    CREATE OPERATOR CLASS filter_timestamp_ops
+        DEFAULT FOR TYPE timestamp USING turbovec AS
+            OPERATOR 1 = (timestamp, timestamp),
+            OPERATOR 2 < (timestamp, timestamp),
+            OPERATOR 3 <= (timestamp, timestamp),
+            OPERATOR 4 >= (timestamp, timestamp),
+            OPERATOR 5 > (timestamp, timestamp),
+            FUNCTION 1 timestamp_cmp(timestamp, timestamp);
     ",
     name = "turbovec_index_am",
     requires = ["turbovec_index_handler_decl", "vec_operators", max_sim]

@@ -1,0 +1,91 @@
+-- pg_turbovec upgrade 2.18.0 -> 2.19.0
+-- Run automatically by `ALTER EXTENSION pg_turbovec UPDATE TO '2.19.0';`.
+
+-- A session that loaded the 2.18 library would read the range conditions
+-- added below as equality, and return too few rows, until it reconnects.
+DO $$
+BEGIN
+    IF EXISTS (SELECT FROM pg_catalog.pg_stat_activity
+                WHERE datname = pg_catalog.current_database()
+                  AND backend_type = 'client backend'
+                  AND pid <> pg_catalog.pg_backend_pid()) THEN
+        RAISE WARNING 'other sessions are connected to this database'
+            USING HINT = 'Sessions that used pg_turbovec before this update must reconnect.';
+    END IF;
+END
+$$;
+
+-- Filter column: range conditions, and the timestamp types.
+ALTER OPERATOR FAMILY filter_integer_ops USING turbovec ADD
+    OPERATOR 2 < (int2, int2),
+    OPERATOR 2 < (int2, int4),
+    OPERATOR 2 < (int2, int8),
+    OPERATOR 2 < (int4, int2),
+    OPERATOR 2 < (int4, int4),
+    OPERATOR 2 < (int4, int8),
+    OPERATOR 2 < (int8, int2),
+    OPERATOR 2 < (int8, int4),
+    OPERATOR 2 < (int8, int8),
+    OPERATOR 3 <= (int2, int2),
+    OPERATOR 3 <= (int2, int4),
+    OPERATOR 3 <= (int2, int8),
+    OPERATOR 3 <= (int4, int2),
+    OPERATOR 3 <= (int4, int4),
+    OPERATOR 3 <= (int4, int8),
+    OPERATOR 3 <= (int8, int2),
+    OPERATOR 3 <= (int8, int4),
+    OPERATOR 3 <= (int8, int8),
+    OPERATOR 4 >= (int2, int2),
+    OPERATOR 4 >= (int2, int4),
+    OPERATOR 4 >= (int2, int8),
+    OPERATOR 4 >= (int4, int2),
+    OPERATOR 4 >= (int4, int4),
+    OPERATOR 4 >= (int4, int8),
+    OPERATOR 4 >= (int8, int2),
+    OPERATOR 4 >= (int8, int4),
+    OPERATOR 4 >= (int8, int8),
+    OPERATOR 5 > (int2, int2),
+    OPERATOR 5 > (int2, int4),
+    OPERATOR 5 > (int2, int8),
+    OPERATOR 5 > (int4, int2),
+    OPERATOR 5 > (int4, int4),
+    OPERATOR 5 > (int4, int8),
+    OPERATOR 5 > (int8, int2),
+    OPERATOR 5 > (int8, int4),
+    OPERATOR 5 > (int8, int8);
+ALTER OPERATOR FAMILY filter_text_ops USING turbovec ADD
+    OPERATOR 2 < (text, text),
+    OPERATOR 3 <= (text, text),
+    OPERATOR 4 >= (text, text),
+    OPERATOR 5 > (text, text);
+ALTER OPERATOR FAMILY filter_uuid_ops USING turbovec ADD
+    OPERATOR 2 < (uuid, uuid),
+    OPERATOR 3 <= (uuid, uuid),
+    OPERATOR 4 >= (uuid, uuid),
+    OPERATOR 5 > (uuid, uuid);
+ALTER OPERATOR FAMILY filter_bool_ops USING turbovec ADD
+    OPERATOR 2 < (bool, bool),
+    OPERATOR 3 <= (bool, bool),
+    OPERATOR 4 >= (bool, bool),
+    OPERATOR 5 > (bool, bool);
+ALTER OPERATOR FAMILY filter_date_ops USING turbovec ADD
+    OPERATOR 2 < (date, date),
+    OPERATOR 3 <= (date, date),
+    OPERATOR 4 >= (date, date),
+    OPERATOR 5 > (date, date);
+CREATE OPERATOR CLASS filter_timestamptz_ops
+    DEFAULT FOR TYPE timestamptz USING turbovec AS
+        OPERATOR 1 = (timestamptz, timestamptz),
+        OPERATOR 2 < (timestamptz, timestamptz),
+        OPERATOR 3 <= (timestamptz, timestamptz),
+        OPERATOR 4 >= (timestamptz, timestamptz),
+        OPERATOR 5 > (timestamptz, timestamptz),
+        FUNCTION 1 timestamptz_cmp(timestamptz, timestamptz);
+CREATE OPERATOR CLASS filter_timestamp_ops
+    DEFAULT FOR TYPE timestamp USING turbovec AS
+        OPERATOR 1 = (timestamp, timestamp),
+        OPERATOR 2 < (timestamp, timestamp),
+        OPERATOR 3 <= (timestamp, timestamp),
+        OPERATOR 4 >= (timestamp, timestamp),
+        OPERATOR 5 > (timestamp, timestamp),
+        FUNCTION 1 timestamp_cmp(timestamp, timestamp);

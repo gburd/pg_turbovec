@@ -98,3 +98,15 @@ pg_turbovec 2.17.0 pins it and installs a predicate reading PostgreSQL's
 pending-interrupt flags: a cancel during a 400k x 256-d `lists = 2000` build
 lands in 0.3 s instead of 187 s.  turbovec lib tests 192/0 on EC2.  Part of
 the e-means upstream proposal (issue #570) if it is ever invited.
+
+## 2026-12-31: carry #9, a heap for the top-k (`carry/emeans` = `0c6ca16`)
+
+Every insertion into a full top-k list rescanned the whole list for its
+minimum, so a search for many candidates spent time proportional to the
+square of their number there (gburd/pg_turbovec#7).  The list is now a binary
+heap with the same eviction order, so results are unchanged.  Pinned by
+`heap_keeps_the_sorted_top_k`.  A good upstream candidate by itself: any
+masked search with a large `k` gains.  Not filed.
+
+`gburd/turbovec:emeans-pr`, the branch for issue #570, now has the parallel
+assignment and `cluster_emeans_cancellable` as well.

@@ -25,7 +25,7 @@
 //! `parking_lot::RwLock` write guard, then marks the entry dirty
 //! and bumps a per-entry `PersistState` mirror that tracks the
 //! relfile-meta-page fields (`bit_width`, `dim`, `n_vectors`,
-//! `version`, `live_ids`). A transaction `PreCommit` callback
+//! `live_ids`). A transaction `PreCommit` callback
 //! drains every dirty entry and runs a single relfile rewrite
 //! per index, then clears the dirty flag and updates the
 //! freshness slot to match the new on-disk `am_version`.
@@ -312,22 +312,6 @@ impl ReadOnlyIndex {
         (res.scores, ids)
     }
 
-    /// Build a by-slot allowlist mask from a set of EXTERNAL ids
-    /// (Phase C operator-path allowlist). `allow_slot[i] == true` iff
-    /// slot `i`'s external id (`slot_to_id[i]`) is in `allowed`. The
-    /// scan ANDs this into the IVF probe/tombstone mask (or uses it
-    /// alone on the flat path) before [`Self::search_masked`], so
-    /// turbovec's blocked kernel skips 32-vector blocks with no
-    /// allowed slot — the same in-kernel block-skip
-    /// `turbovec.knn(..., allowed)` gets, now on the ORDER BY path.
-    /// O(n) bools, built only when an allowlist is active.
-    pub fn allow_slot_mask(&self, allowed: &HashSet<u64>) -> Vec<bool> {
-        self.slot_to_id
-            .iter()
-            .map(|id| allowed.contains(id))
-            .collect()
-    }
-
     /// Bounds-checked `slot_to_id[slot]`: a slot past the id table
     /// means a torn/corrupt read (see relfile chain over-read), so
     /// turn it into a clean PG ERROR with a REINDEX hint instead of a
@@ -557,17 +541,13 @@ impl BqIndex {
         }
         (scores, ids)
     }
+}
 
-    /// Build a by-slot allowlist mask (Phase C) from a set of EXTERNAL
-    /// ids, same contract as [`ReadOnlyIndex::allow_slot_mask`]. The scan
-    /// ANDs this into the probe/tombstone mask before
-    /// [`Self::search_masked`].
-    pub(crate) fn allow_slot_mask(&self, allowed: &HashSet<u64>) -> Vec<bool> {
-        self.slot_to_id
-            .iter()
-            .map(|id| allowed.contains(id))
-            .collect()
-    }
+/// Whether `slot`'s bit is set in a VACUUM tombstone bitmap.
+fn is_dead_bit(bitmap: &[u8], slot: usize) -> bool {
+    bitmap
+        .get(slot / 8)
+        .is_some_and(|b| (b >> (slot % 8)) & 1 != 0)
 }
 
 impl OocIvfIndex {
@@ -668,9 +648,15 @@ impl OocIvfIndex {
         query: &[f32],
         k: usize,
         probed: &[u32],
-        allow: Option<&HashSet<u64>>,
+        allow: Option<&TidSet>,
     ) -> Option<(Vec<f32>, Vec<u64>)> {
         let dead = self.tombstones.as_slice();
+        // Rows to leave out of the compact index: dead, or not allowed.
+        let skipped = |slot: usize| {
+            is_dead_bit(dead, slot)
+                || allow.is_some_and(|set| !set.contains(&self.id_at_global_checked(slot)))
+        };
+        let skip_none = dead.is_empty() && allow.is_none();
         // Collect the probed cells' contiguous slot ranges, in cell
         // order, deduping cell ids. Track the global slot of each
         // compact slot for the remap. We expand tombstoned slots out
@@ -679,13 +665,6 @@ impl OocIvfIndex {
         let mut seen = vec![false; self.lists];
         // global_slots[compact_slot] = global slot index.
         let mut global_slots: Vec<u32> = Vec::new();
-        let tombstoned = |slot: usize| -> bool {
-            if dead.is_empty() {
-                return false;
-            }
-            let byte = slot / 8;
-            byte < dead.len() && (dead[byte] >> (slot % 8)) & 1 != 0
-        };
         // Phase Z5 (bounded delta): the probed cells, PLUS the append region.
         //
         // `aminsert` cannot place a row into its cell without an O(n)
@@ -716,41 +695,28 @@ impl OocIvfIndex {
             ))
         });
         for (start, end) in cell_ranges.chain(delta_range) {
-            // The gather copies code bytes for [start, end); the
-            // tombstone skip is applied to the compact slot list so
-            // dead rows are dropped after the gather (the gather is
-            // contiguous and cheap; filtering bytes mid-gather would
-            // fragment it). We record the live global slots and, when
-            // there ARE tombstones in the range, gather per-live-run
-            // instead of the whole cell.
-            if dead.is_empty() {
+            if skip_none {
                 if end > start {
                     ranges.push((start, end - start));
-                    for s in start..end {
-                        global_slots.push(s as u32);
+                    global_slots.extend(start as u32..end as u32);
+                }
+                continue;
+            }
+            // Split the range into runs of rows to score, so the gather reads
+            // only the pages those rows are on.
+            let mut run_start: Option<u64> = None;
+            for s in start..end {
+                if skipped(s as usize) {
+                    if let Some(rs) = run_start.take() {
+                        ranges.push((rs, s - rs));
                     }
+                } else {
+                    run_start.get_or_insert(s);
+                    global_slots.push(s as u32);
                 }
-            } else {
-                // Build contiguous live runs within the cell so the
-                // gather only copies live slots' bytes.
-                let mut run_start: Option<u64> = None;
-                let mut s = start;
-                while s < end {
-                    if tombstoned(s as usize) {
-                        if let Some(rs) = run_start.take() {
-                            ranges.push((rs, s - rs));
-                        }
-                    } else {
-                        if run_start.is_none() {
-                            run_start = Some(s);
-                        }
-                        global_slots.push(s as u32);
-                    }
-                    s += 1;
-                }
-                if let Some(rs) = run_start.take() {
-                    ranges.push((rs, end - rs));
-                }
+            }
+            if let Some(rs) = run_start {
+                ranges.push((rs, end - rs));
             }
         }
         let n_compact = global_slots.len();
@@ -799,19 +765,6 @@ impl OocIvfIndex {
         // its own chunk's top-`k`), so the returned SET matches a
         // serial scan. Tie order at the k-th boundary is immaterial:
         // the executor re-ranks by exact distance (xs_recheckorderby).
-        //
-        // Phase C operator-path allowlist: a compact-slot mask
-        // (allow_compact[cslot] = that compact slot's id is allowed),
-        // pushed into the blocked kernel per chunk so the 32-vector
-        // block-skip applies to the OOC path too. Only built when an
-        // allowlist is active.
-        let allow_compact: Option<Vec<bool>> = allow.map(|set| {
-            global_slots
-                .iter()
-                .map(|&gs| set.contains(&self.id_at_global_checked(gs as usize)))
-                .collect()
-        });
-
         let t = guc::resolve_scan_parallelism(n_compact);
         let (cscores, cslots): (Vec<f32>, Vec<i64>) = if t <= 1 {
             // Serial: one sub-index over all compact rows (the
@@ -819,26 +772,11 @@ impl OocIvfIndex {
             // On a 1-thread pool so the chunk's own turbovec search cannot
             // fan out onto rayon's global pool.
             let res = single_thread_pool().install(|| {
-                self.search_compact_chunk(
-                    &compact_codes,
-                    &compact_scales,
-                    0,
-                    n_compact,
-                    query,
-                    k,
-                    allow_compact.as_deref(),
-                )
+                self.search_compact_chunk(&compact_codes, &compact_scales, 0, n_compact, query, k)
             });
             (res.scores, res.indices)
         } else {
-            self.search_compact_parallel(
-                &compact_codes,
-                &compact_scales,
-                query,
-                k,
-                allow_compact.as_deref(),
-                t,
-            )
+            self.search_compact_parallel(&compact_codes, &compact_scales, query, k, t)
         };
 
         let mut ids = Vec::with_capacity(cslots.len());
@@ -883,7 +821,6 @@ impl OocIvfIndex {
         row_end: usize,
         query: &[f32],
         k: usize,
-        allow_compact: Option<&[bool]>,
     ) -> SearchResults {
         let n_rows = row_end - row_start;
         let stride = self.codes_stride as usize;
@@ -908,10 +845,7 @@ impl OocIvfIndex {
         )
         .expect("search_compact_chunk: from_parts rejected the gathered chunk");
         sub.prepare();
-        let mut res = match allow_compact {
-            None => sub.search(query, k),
-            Some(all) => sub.search_with_mask(query, k, Some(&all[row_start..row_end])),
-        };
+        let mut res = sub.search(query, k);
         // Lift chunk-local slots to global compact slots.
         if row_start != 0 {
             for idx in res.indices.iter_mut() {
@@ -934,7 +868,6 @@ impl OocIvfIndex {
         compact_scales: &[f32],
         query: &[f32],
         k: usize,
-        allow_compact: Option<&[bool]>,
         t: usize,
     ) -> (Vec<f32>, Vec<i64>) {
         use rayon::prelude::*;
@@ -954,15 +887,7 @@ impl OocIvfIndex {
             bounds
                 .par_iter()
                 .map(|&(s, e)| {
-                    self.search_compact_chunk(
-                        compact_codes,
-                        compact_scales,
-                        s,
-                        e,
-                        query,
-                        k,
-                        allow_compact,
-                    )
+                    self.search_compact_chunk(compact_codes, compact_scales, s, e, query, k)
                 })
                 .collect()
         };
@@ -1173,23 +1098,20 @@ impl ScanHandle {
         }
     }
 
-    /// Build a by-slot allowlist mask (Phase C) from a set of external
-    /// ids, for the arms whose slot order matches the on-disk layout
-    /// ([`ScanHandle::ReadOnly`] and [`ScanHandle::Bq`]). Returns `None`
-    /// for the `Mutable` arm (slot order diverged — the caller
-    /// post-filters by the allowlist instead) and the `Ooc` arm (which masks
-    /// the compact sub-index inside `search_ooc`).
-    pub(crate) fn allow_slot_mask(&self, allowed: &HashSet<u64>) -> Option<Vec<bool>> {
+    /// The row id of every slot, for the arms whose slots are in on-disk
+    /// order.  `None` for `Mutable`, whose slots are not, and for `Ooc`, which
+    /// restricts its search inside `search_ooc`.
+    pub(crate) fn slot_ids(&self) -> Option<&[u64]> {
         match self {
-            ScanHandle::ReadOnly(a) => Some(a.allow_slot_mask(allowed)),
-            ScanHandle::Bq(a) => Some(a.allow_slot_mask(allowed)),
+            ScanHandle::ReadOnly(a) => Some(&a.slot_to_id),
+            ScanHandle::Bq(a) => Some(&a.slot_to_id),
             ScanHandle::Mutable(_) | ScanHandle::Ooc(_) => None,
         }
     }
 
     /// Top-`k` over exactly the external ids in `allowed`, for the
     /// `Mutable` arm (this transaction's own uncommitted copy, whose slot
-    /// order no longer matches disk, so [`Self::allow_slot_mask`] cannot
+    /// order no longer matches disk, so a slot mask cannot
     /// apply).  `IdMapIndex` resolves the ids to its own slots and runs the
     /// same in-kernel masked search, so the result is the true top-`k`
     /// among `allowed` rather than a post-filtered unfiltered search.
@@ -1199,7 +1121,7 @@ impl ScanHandle {
         &self,
         queries: &[f32],
         k: usize,
-        allowed: &HashSet<u64>,
+        allowed: &TidSet,
     ) -> Option<(Vec<f32>, Vec<u64>)> {
         let ScanHandle::Mutable(a) = self else {
             return None;
@@ -1235,18 +1157,6 @@ impl ScanHandle {
             _ => &[],
         }
     }
-
-    /// An all-live slot mask (every slot `true`) for a `ReadOnly` handle, whose
-    /// slot order is the on-disk order a tombstone bitmap is indexed by; `None`
-    /// for every other arm.
-    pub(crate) fn allow_all_slot_mask(&self) -> Option<Vec<bool>> {
-        match self {
-            ScanHandle::ReadOnly(_) => Some(vec![true; self.len()]),
-            // Bq applies its own tombstones; Mutable/Ooc slot order is not
-            // the on-disk order the bitmap is indexed by.
-            ScanHandle::Bq(_) | ScanHandle::Mutable(_) | ScanHandle::Ooc(_) => None,
-        }
-    }
 }
 
 /// Composite cache key. `attnum = 0` is reserved for the index AM
@@ -1269,7 +1179,6 @@ pub struct PersistState {
     pub bit_width: i32,
     pub dim: i32,
     pub n_vectors: i64,
-    pub version: i32,
     pub live_ids: Vec<u64>,
     /// v1.29.1 corruption fix #2 (deferred-flush lost-update): the
     /// SET of external ids this transaction upserted (inserted or
@@ -1289,6 +1198,11 @@ pub struct PersistState {
     /// transaction's; see [`abort_subxact`].
     pub touched_subxacts: Vec<pg_sys::SubTransactionId>,
 }
+
+/// The rows a scan may return, by index id (heap TID).  Looked up once per
+/// candidate slot, up to every slot of the index per scan, so the hash is a
+/// cheap one.
+pub(crate) type TidSet = rustc_hash::FxHashSet<u64>;
 
 /// What a cache entry actually holds. The index-AM scan path
 /// installs the lightweight [`Stored::ReadOnly`] variant (no
@@ -1364,7 +1278,7 @@ struct Entry {
     relfilenode: u32,
     /// Freshness signal. For the knn path this is `count(*)`; for
     /// the AM path this is the relfile meta page's `am_version`
-    /// at load time, advanced to `persist.version` after a
+    /// at load time, advanced to the version stamped by a
     /// successful commit-time persist.
     n_rows: i64,
     /// Insertion order for LRU eviction. Higher = more recently used.
@@ -1727,7 +1641,7 @@ pub fn am_install(
 /// otherwise `None` (caller must install a fresh entry).
 ///
 /// The closure is invoked with `&mut PersistState` and is
-/// responsible for advancing `n_vectors`, `version`, and
+/// responsible for advancing `n_vectors` and
 /// `live_ids`. The `dirty` flag is set after the closure returns.
 pub fn am_mark_dirty<F: FnOnce(&mut PersistState)>(key: CacheKey, f: F) -> bool {
     let mut g = CACHE.lock();
@@ -1789,7 +1703,7 @@ pub fn drain_dirty() -> Vec<DirtyEntry> {
 }
 
 /// Mark `key`'s entry clean and advance its freshness slot to the
-/// current `persist.version`, so subsequent in-backend lookups hit
+/// version the flush stamped, so subsequent in-backend lookups hit
 /// without forcing another reload. Called after the relfile
 /// rewrite succeeds.
 ///
@@ -1813,12 +1727,9 @@ pub fn drain_dirty() -> Vec<DirtyEntry> {
 /// writer or a VACUUM did, the reconcile merged their changes on disk but the
 /// snapshot lacks them, so the entry is DROPPED (the next scan or insert in
 /// this backend reloads from disk). Otherwise it is kept and labelled with the
-/// version actually stamped, which `next_am_version` may have pushed past this
-/// backend's own count. Before this, the entry was always kept and labelled
-/// with the backend's own count: when another writer had committed in
-/// between, that label could equal the disk version, so this backend's next
-/// scan served its pre-merge snapshot as current and silently missed the
-/// other writer's rows. `None` (index dropped mid-transaction) also drops it.
+/// version stamped. Labelling a snapshot that lacks another writer's rows with
+/// the disk version would make this backend's next scan silently miss them.
+/// `None` (index dropped mid-transaction) also drops it.
 pub fn clear_dirty(key: CacheKey, outcome: Option<crate::index::relfile::FlushOutcome>) {
     let mut g = CACHE.lock();
     match outcome {
@@ -1836,7 +1747,6 @@ pub fn clear_dirty(key: CacheKey, outcome: Option<crate::index::relfile::FlushOu
                     o.stamped_version as i64
                 };
                 if let Some(p) = entry.persist.as_mut() {
-                    p.version = o.stamped_version as i32;
                     p.touched_ids.clear();
                     p.touched_subxacts.clear();
                 }
@@ -2012,7 +1922,6 @@ pub(crate) unsafe fn rebase_dirty_entry(index_relation: pg_sys::Relation, key: C
         e.n_rows = disk_version as i64;
         if let Some(p) = e.persist.as_mut() {
             p.n_vectors = live_ids.len() as i64;
-            p.version = disk_version + p.touched_ids.len() as i32;
             p.live_ids = live_ids;
         }
     }

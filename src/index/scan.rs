@@ -9,7 +9,7 @@ use std::ffi::c_int;
 use pgrx::pg_sys;
 use pgrx::prelude::*;
 
-use crate::cache::{self, CacheKey};
+use crate::cache::{self, CacheKey, TidSet};
 use crate::guc;
 use crate::index::relfile;
 use crate::kernels;
@@ -161,9 +161,9 @@ unsafe fn warn_index_degraded(rel: pg_sys::Relation, indexrelid: pg_sys::Oid) {
     );
 }
 
-/// Scan-private state. Lives in the scan's memory context (allocated
-/// by `palloc0` so all fields start zeroed).
-#[repr(C)]
+/// Scan-private state, owned by the scan's memory context (see
+/// `ambeginscan`).
+#[derive(Default)]
 pub(crate) struct ScanOpaque {
     /// Cached query vector - set by `amrescan`, consumed by the
     /// first `amgettuple`.
@@ -215,12 +215,14 @@ pub(crate) struct ScanOpaque {
     /// the first `amgettuple` (not re-parsed per refill) and reused
     /// for every (re)built mask, so the slot-bool build is the only
     /// per-search cost and only when an allowlist is active.
-    allow: Option<HashSet<u64>>,
-    /// v2.17.0: the filter-column key from `amrescan` (`filter.rs`), or
-    /// `None` when the query has no `WHERE col = v` on the filter column.
+    allow: Option<TidSet>,
+    /// v2.17.0: the filter-column keys from `amrescan` (`filter.rs`), or
+    /// `None` when the query has no condition on the filter column.
     /// Resolved to a TID set on the first `amgettuple` and merged into
     /// `allow`.
-    filter: Option<crate::index::filter::FilterKey>,
+    filter: Option<crate::index::filter::FilterKeys>,
+    /// The btree `filter` was looked up in, kept across rescans.
+    filter_btree: Option<pg_sys::Oid>,
 }
 
 /// IVF coarse-search state cached across an iterative scan so a
@@ -355,29 +357,11 @@ pub(crate) unsafe extern "C-unwind" fn ambeginscan(
         }
     }
 
-    // Allocate ScanOpaque inside the scan's memory context.
-    let opaque_ptr = pg_sys::palloc0(std::mem::size_of::<ScanOpaque>()) as *mut ScanOpaque;
-    if opaque_ptr.is_null() {
-        error!("turbovec: failed to palloc ScanOpaque");
-    }
-    std::ptr::write(
-        opaque_ptr,
-        ScanOpaque {
-            query: Vec::new(),
-            results: Vec::new(),
-            distances: Vec::new(),
-            cursor: 0,
-            fetched: false,
-            arc: None,
-            current_k: 0,
-            n_live: 0,
-            emitted: HashSet::new(),
-            ivf: None,
-            allow: None,
-            filter: None,
-        },
-    );
-
+    // The state owns heap allocations PostgreSQL knows nothing about, up to a
+    // reference to the whole cached index.  Tie it to the memory context, so
+    // a scan that ends in an error, which never reaches `amendscan`, frees it.
+    let opaque_ptr =
+        pgrx::PgMemoryContexts::CurrentMemoryContext.leak_and_drop_on_delete(ScanOpaque::default());
     (*scan).opaque = opaque_ptr as *mut std::ffi::c_void;
     scan
 }
@@ -419,12 +403,8 @@ pub(crate) unsafe extern "C-unwind" fn amrescan(
     if opaque.is_null() {
         error!("turbovec amrescan: opaque is null");
     }
-    (*opaque).filter = if keys.is_null() {
-        None
-    } else {
-        crate::index::filter::decode_keys((*scan).indexRelation, keys, nkeys)
-    };
-    if (*opaque).filter.is_none() {
+    let filter = crate::index::filter::decode_keys(keys, nkeys);
+    if filter.is_none() {
         crate::index::filter::record_unfiltered();
     }
 
@@ -451,21 +431,17 @@ pub(crate) unsafe extern "C-unwind" fn amrescan(
     };
 
     let normalise = guc::NORMALIZE_ON_INSERT.get();
-    (*opaque).query = if normalise {
+    let query = if normalise {
         kernels::normalise_to_vec(query.as_slice())
     } else {
         query.as_slice().to_vec()
     };
-    (*opaque).results.clear();
-    (*opaque).distances.clear();
-    (*opaque).cursor = 0;
-    (*opaque).fetched = false;
-    (*opaque).arc = None;
-    (*opaque).current_k = 0;
-    (*opaque).n_live = 0;
-    (*opaque).emitted.clear();
-    (*opaque).ivf = None;
-    (*opaque).allow = None;
+    *opaque = ScanOpaque {
+        query,
+        filter,
+        filter_btree: (*opaque).filter_btree,
+        ..Default::default()
+    };
 }
 
 /// `amgettuple`: on first call run the search and cache results;
@@ -714,14 +690,14 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
         // ONCE per scan (not per refill). None = unfiltered hot path.
         (*opaque).allow = parse_allowlist();
 
-        // v2.17.0 filter column: resolve `WHERE col = v` to its heap TIDs
+        // v2.17.0 filter column: resolve its condition to heap TIDs
         // and narrow the search to them (see `filter.rs`).  `k` and the
         // probe count are widened so the scan keeps as many qualifying
         // candidates as an unfiltered scan would.
         let mut probes = crate::guc::PROBES.get().max(1) as usize;
         let mut k = k;
-        if let Some(key) = (*opaque).filter {
-            match apply_filter(scan, opaque, key, n_live, k, probes) {
+        if let Some(keys) = &(*opaque).filter {
+            match apply_filter(scan, opaque, keys, n_live, k, probes) {
                 FilterPlan::Empty => {
                     (*opaque).fetched = true;
                     return false;
@@ -875,39 +851,16 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
     true
 }
 
-/// `amendscan`: drop the Rust-owned state in `ScanOpaque`.
-///
-/// `ScanOpaque` lives in palloc'd memory (freed by the scan memory context),
-/// but it OWNS heap allocations PostgreSQL knows nothing about: `Vec`s, the
-/// `emitted` / `allow` `HashSet`s, the IVF context, and -- the expensive one --
-/// `arc`, an `Arc` clone of the backend cache's whole-index handle. Freeing the
-/// palloc chunk never runs their destructors, so before this fix every scan
-/// leaked them. The `Arc` leak is the dangerous part: while the cache entry is
-/// current the leaked clone just shares the entry's allocation, but once another
-/// session commits, the next scan evicts the stale entry and installs a fresh
-/// one, and the leaked clone keeps the OLD index alive forever. A long-lived
-/// backend scanning an index under concurrent writes therefore grew by ~one
-/// whole in-memory index per commit it observed, until the OOM killer took it
-/// -- and with it the postmaster (crash recovery). Found by the v2.11.0
-/// sustained-insert soak; present since the scan opaque first held an `Arc`
-/// (v1.8.0). Repro: `amendscan_releases_cached_index_handle`.
-///
-/// `std::ptr::read` moves the struct out (the palloc'd bytes are left as-is
-/// and freed with the context); nulling `opaque` makes a second call a no-op.
-///
-/// ponytail: an ERROR/cancel mid-scan aborts without calling `amendscan`, so
-/// that scan's opaque still leaks (bounded: one per errored scan, vs. one per
-/// scan before). Closing it fully means a `MemoryContextRegisterResetCallback`
-/// guard registered in `ambeginscan`; add it if statement_timeout-heavy
-/// workloads show backend RSS growth.
+/// `amendscan`: release what the scan state owns now, rather than when the
+/// memory context goes away.  The important part is `arc`: while a finished
+/// scan holds it, an index another session has since changed stays in memory.
 #[pgrx::pg_guard]
 pub(crate) unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
     if scan.is_null() || (*scan).opaque.is_null() {
         return;
     }
-    let opaque = (*scan).opaque as *mut ScanOpaque;
+    *((*scan).opaque as *mut ScanOpaque) = ScanOpaque::default();
     (*scan).opaque = std::ptr::null_mut();
-    drop(std::ptr::read(opaque));
 }
 
 /// Raise the error for an index written by a release before 2.0.0.
@@ -1245,7 +1198,7 @@ unsafe fn ivf_setup_and_search(
     query: &[f32],
     k: usize,
     n_live: usize,
-    allow: Option<&HashSet<u64>>,
+    allow: Option<&TidSet>,
     probes: usize,
 ) -> Option<(IvfScanCtx, Vec<f32>, Vec<u64>)> {
     // Phase B-1/B-2: out-of-core cell-scoped path. The handle owns
@@ -1338,7 +1291,7 @@ unsafe fn ivf_setup_and_search_ooc(
     ooc: &std::sync::Arc<cache::OocIvfIndex>,
     query: &[f32],
     k: usize,
-    allow: Option<&HashSet<u64>>,
+    allow: Option<&TidSet>,
     probes: usize,
 ) -> Option<(IvfScanCtx, Vec<f32>, Vec<u64>)> {
     let lists = ooc.lists();
@@ -1387,25 +1340,16 @@ fn apply_tombstones(mask: &mut [bool], tombstones: &[u8]) {
     }
 }
 
-/// AND the Phase C operator-path allowlist into a (probe+tombstone)
-/// slot mask in place. A `None` allowlist (the unfiltered hot path)
-/// leaves the mask untouched and costs nothing. For an allowlist over
-/// a [`cache::ScanHandle::ReadOnly`] handle, clear every mask slot
-/// whose external id is not in the allowlist; the blocked kernel then
-/// skips blocks with no surviving slot. The `arc.allow_slot_mask`
-/// returns `None` for non-ReadOnly handles (Mutable / Ooc), which the
-/// IVF path never reaches with a mask (Mutable falls back to flat;
-/// Ooc masks inside `search_ooc`).
+/// Clear every slot of `mask` whose row is not in `allow`, so the blocked
+/// kernel skips the blocks left empty.  Without an allowlist, or on a handle
+/// whose slots are not in on-disk order, the mask is left as it is.
 #[inline]
-fn apply_allowlist(mask: &mut [bool], arc: &cache::ScanHandle, allow: Option<&HashSet<u64>>) {
-    let Some(set) = allow else {
+fn apply_allowlist(mask: &mut [bool], arc: &cache::ScanHandle, allow: Option<&TidSet>) {
+    let (Some(set), Some(ids)) = (allow, arc.slot_ids()) else {
         return;
     };
-    let Some(allow_slot) = arc.allow_slot_mask(set) else {
-        return;
-    };
-    for (m, a) in mask.iter_mut().zip(allow_slot.iter()) {
-        *m = *m && *a;
+    for (m, id) in mask.iter_mut().zip(ids) {
+        *m = *m && set.contains(id);
     }
 }
 
@@ -1417,7 +1361,7 @@ enum FilterPlan {
     Search { k: usize, probes: usize },
 }
 
-/// Resolve the scan's filter key to heap TIDs, merge them into the scan's
+/// Resolve the scan's filter keys to heap TIDs, merge them into the scan's
 /// allow set, and pick the first search's `k` and IVF probe count.
 ///
 /// * No usable btree (or more than `turbovec.filter_max_matches` rows): keep
@@ -1439,7 +1383,7 @@ enum FilterPlan {
 unsafe fn apply_filter(
     scan: pg_sys::IndexScanDesc,
     opaque: *mut ScanOpaque,
-    key: crate::index::filter::FilterKey,
+    keys: &crate::index::filter::FilterKeys,
     n_live: usize,
     k: usize,
     probes: usize,
@@ -1448,7 +1392,13 @@ unsafe fn apply_filter(
 
     let cap = (crate::guc::FILTER_MAX_MATCHES.get().max(1)) as usize;
     let snapshot = (*scan).xs_snapshot;
-    let Some(matches) = collect_matches((*scan).indexRelation, key, snapshot, cap) else {
+    let Some(matches) = collect_matches(
+        (*scan).indexRelation,
+        keys,
+        snapshot,
+        cap,
+        &mut (*opaque).filter_btree,
+    ) else {
         record(FilterReport {
             mode: FilterMode::PostFilter,
             matches: 0,
@@ -1529,7 +1479,7 @@ pub(crate) fn filtered_search_shape_for_test(
 }
 
 /// Parse the `turbovec.allowlist` GUC (a CSV of heap TIDs) into a
-/// `HashSet<u64>` for this scan (Phase C operator-path allowlist).
+/// [`TidSet`] for this scan (Phase C operator-path allowlist).
 ///
 /// The index AM keys every vector by its heap **TID** (the
 /// `pgrx::itemptr::item_pointer_to_u64` encoding, `(block << 32) |
@@ -1545,14 +1495,14 @@ pub(crate) fn filtered_search_shape_for_test(
 /// are ignored. A non-integer token ERRORs the scan clearly. Tokens
 /// are parsed as `i64` (the SQL bigint domain) then reinterpreted as
 /// the `u64` TID domain.
-fn parse_allowlist() -> Option<HashSet<u64>> {
+fn parse_allowlist() -> Option<TidSet> {
     let raw = guc::ALLOWLIST.get()?;
     let s = raw.to_string_lossy();
     let s = s.trim();
     if s.is_empty() {
         return None;
     }
-    let mut set = HashSet::new();
+    let mut set = TidSet::default();
     for tok in s.split(',') {
         let tok = tok.trim();
         if tok.is_empty() {
@@ -1624,18 +1574,16 @@ fn flat_search_live(
     arc: &cache::ScanHandle,
     query: &[f32],
     k: usize,
-    allow: Option<&HashSet<u64>>,
+    allow: Option<&TidSet>,
 ) -> (Vec<f32>, Vec<u64>) {
     let tombstones = arc.tombstones();
     if tombstones.iter().all(|&b| b == 0) {
         return flat_search(arc, query, k, allow);
     }
-    let mask = match allow {
-        Some(set) => arc.allow_slot_mask(set),
-        None => arc.allow_all_slot_mask(),
-    };
-    if let Some(mut m) = mask {
+    if let Some(ids) = arc.slot_ids() {
+        let mut m = vec![true; ids.len()];
         apply_tombstones(&mut m, tombstones);
+        apply_allowlist(&mut m, arc, allow);
         if let Some(res) = arc.search_masked(query, k, &m) {
             return res;
         }
@@ -1647,13 +1595,15 @@ fn flat_search(
     arc: &cache::ScanHandle,
     query: &[f32],
     k: usize,
-    allow: Option<&HashSet<u64>>,
+    allow: Option<&TidSet>,
 ) -> (Vec<f32>, Vec<u64>) {
     let Some(set) = allow else {
         return arc.search(query, k);
     };
-    if let Some(mask) = arc.allow_slot_mask(set) {
-        // ReadOnly: in-kernel block-skip over the allowlist mask.
+    if let Some(ids) = arc.slot_ids() {
+        // In-kernel block-skip over the allowlist mask.
+        let mut mask = vec![true; ids.len()];
+        apply_allowlist(&mut mask, arc, allow);
         if let Some(res) = arc.search_masked(query, k, &mask) {
             return res;
         }

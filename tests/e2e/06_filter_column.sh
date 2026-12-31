@@ -93,3 +93,26 @@ masked=$(PGOPTIONS="-c search_path=public,turbovec -c turbovec.filter_exact_max=
       -c "SELECT mode FROM turbovec.last_filter_mode()")
 expect "masked path: ten tenant-7 rows" "$(echo "$masked" | head -1)" "10/10"
 expect "masked path mode" "$(echo "$masked" | tail -1)" "masked"
+
+# Arrays and ranges are index conditions too, and follow MVCC the same way.
+q -c "INSERT INTO fc VALUES (5011, 81, $(vec 5011)), (5012, 82, $(vec 5012)), (5013, 90, $(vec 5013))"
+where() { # where <condition>: the ids it returns, from an index scan that used it
+    local plan
+    plan=$(q -c "SET enable_seqscan = off" -c "SET enable_bitmapscan = off" -c "SET enable_sort = off" \
+             -c "EXPLAIN (COSTS OFF) SELECT id FROM fc WHERE $1 ORDER BY emb <=> $(vec 5011) LIMIT 10")
+    echo "$plan" | grep -q "Index Cond" || { echo "not an index condition: $plan" >&2; return 1; }
+    q -c "SET enable_seqscan = off" -c "SET enable_bitmapscan = off" -c "SET enable_sort = off" \
+      -c "SELECT coalesce(string_agg(id::text, ' ' ORDER BY id), '') FROM (
+            SELECT id FROM fc WHERE $1 ORDER BY emb <=> $(vec 5011) LIMIT 10) s"
+}
+expect "IN list" "$(where "tenant IN (81, 90, 99)")" "5011 5013"
+expect "range" "$(where "tenant > 80 AND tenant <= 82")" "5011 5012"
+q -c "UPDATE fc SET tenant = 83 WHERE id = 5011" -c "DELETE FROM fc WHERE id = 5012"
+expect "range after an update and a delete" "$(where "tenant BETWEEN 81 AND 83")" "5011"
+expect "IN list no longer matches the updated row" "$(where "tenant IN (81, 82)")" ""
+
+# A prepared statement's generic plan takes its bounds and array at run time.
+expect "generic plan" "$(q -c "SET enable_seqscan = off" -c "SET enable_bitmapscan = off" -c "SET enable_sort = off" \
+    -c "SET plan_cache_mode = force_generic_plan" \
+    -c "PREPARE p(int[], int) AS SELECT id FROM fc WHERE tenant = ANY (\$1) AND tenant < \$2 ORDER BY emb <=> $(vec 5011) LIMIT 10" \
+    -c "EXECUTE p('{83,90}', 90)" -c "EXECUTE p('{83,90}', 91)" -c "EXECUTE p(NULL, 91)" | sort | tr '\n' ' ')" "5011 5011 5013 "

@@ -300,7 +300,6 @@ unsafe fn flush_to_relfile(
         idx.scales(),
         idx.slot_to_id(),
         touched_ids,
-        state.version as u32,
         crate::index::relfile::PreparedParts {
             // wire v8: persist only the per-index TQ+ pair (empty =
             // identity today); codebook + rotation derived at open.

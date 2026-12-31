@@ -208,7 +208,7 @@ pub(crate) unsafe fn retire_tombstoned(
     );
     let flat = MetaPageData {
         kind: crate::index::page::KIND_SINGLE,
-        am_version: meta.am_version.saturating_add(1),
+        am_version: next_am_version(Some(meta.am_version)),
         graph_first: 0,
         graph_count: 0,
         graph_offsets_bytes: 0,
@@ -1357,52 +1357,32 @@ pub(crate) fn reconcile_flush_image(
     }
 }
 
-/// The `am_version` a relfile rewrite must stamp: strictly greater than the
-/// version currently on disk, and never below what the writer computed.
+/// The `am_version` a rewrite of the index must stamp, given the one on disk
+/// (`None` for an index without a meta page).
 ///
 /// `am_version` is half of the scan cache's freshness key
-/// `(relfilenode, am_version)` (`cache::scan_lookup`). Every rewrite that
-/// changes index content MUST advance it, or a backend that cached the
-/// previous state keeps serving it. A deferred-commit writer computes its
-/// version as `version_existing + rows` from the meta it loaded at its first
-/// insert, which is stale if another writer committed in between; taking the
-/// max with `disk + 1` under the exclusive rewrite lock makes every committed
-/// rewrite's version unique and increasing. The version grows by one per row
-/// inserted into or vacuumed from the index, and REINDEX resets it. At
-/// `u32::MAX` it saturates, and sessions would keep serving what they have
-/// cached; `saturating_add` only prevents it wrapping back to a small value.
-pub(crate) fn next_am_version(on_disk: Option<u32>, proposed: u32) -> u32 {
-    match on_disk {
-        Some(d) => proposed.max(d.saturating_add(1)),
-        None => proposed,
-    }
+/// `(relfilenode, am_version)` (`cache::scan_lookup`).  Every rewrite that
+/// changes index content must change it, or a backend that cached the
+/// previous state keeps serving it.  Read the version on disk under the
+/// exclusive rewrite lock: one read earlier may be another writer's by now.
+///
+/// Versions are only compared for equality, so the counter may wrap.  A
+/// backend could then mistake a cached index for the current one only after
+/// missing exactly 2^32 rewrites.
+pub(crate) fn next_am_version(on_disk: Option<u32>) -> u32 {
+    on_disk.map_or(1, |v| v.wrapping_add(1))
 }
 
 #[cfg(test)]
 mod next_am_version_tests {
     use super::next_am_version;
 
+    /// Every rewrite changes the version, also at the end of the range.
     #[test]
-    fn overlapping_writer_is_pushed_past_the_committed_version() {
-        // A and B both loaded V=1 and each inserted one row (proposed 2);
-        // A committed 2, so B must stamp 3, not 2.
-        assert_eq!(next_am_version(Some(2), 2), 3);
-    }
-
-    #[test]
-    fn a_writer_ahead_of_disk_keeps_its_own_count() {
-        // One writer, 10 rows from V=1: proposed 11 is already > disk+1.
-        assert_eq!(next_am_version(Some(1), 11), 11);
-    }
-
-    #[test]
-    fn no_meta_on_disk_uses_the_proposal() {
-        assert_eq!(next_am_version(None, 1), 1);
-    }
-
-    #[test]
-    fn never_wraps_at_u32_max() {
-        assert_eq!(next_am_version(Some(u32::MAX), 5), u32::MAX);
+    fn always_changes() {
+        assert_eq!(next_am_version(None), 1);
+        assert_eq!(next_am_version(Some(1)), 2);
+        assert_ne!(next_am_version(Some(u32::MAX)), u32::MAX);
     }
 }
 
@@ -1498,7 +1478,6 @@ pub(crate) unsafe fn reconcile_and_write_flush(
     snap_scales: &[f32],
     snap_ids: &[u64],
     touched_ids: &[u64],
-    am_version: u32,
     prepared: PreparedParts<'_>,
 ) -> FlushOutcome {
     // Take the exclusive rewrite lock for the WHOLE reconcile (read
@@ -1521,16 +1500,7 @@ pub(crate) unsafe fn reconcile_and_write_flush(
             );
         }
     }
-    // v2.14.1: the version this flush stamps must be STRICTLY greater than
-    // what is on disk now. `am_version` is this writer's own
-    // `version_existing + rows`, computed from the meta it loaded at its first
-    // insert; a writer that committed in between has already stamped at least
-    // that, so two overlapping writers each inserting one row would both stamp
-    // V+1 and the second content change would leave the scan cache's
-    // `(relfilenode, am_version)` key unchanged -- a backend that cached the
-    // first commit keeps serving it. Read under the exclusive rewrite lock
-    // taken above, so no other writer can slip in between.
-    let am_version = next_am_version(disk_meta.as_ref().map(|m| m.am_version), am_version);
+    let am_version = next_am_version(disk_meta.as_ref().map(|m| m.am_version));
     // Phase Z1: remember whether this index was built IVF, BEFORE the
     // rewrite plans a fresh (necessarily flat) meta page. This append
     // cannot place the row in its cell without an O(n) reshuffle, so the
@@ -1955,7 +1925,7 @@ pub(crate) unsafe fn append_colbert(
         packed_codes,
         scales,
         slot_to_id,
-        meta.am_version.saturating_add(1),
+        next_am_version(Some(meta.am_version)),
         Some(prepared),
         Some(IvfParts {
             // An index that came out of a crash (init fork) has none, but only
@@ -4359,8 +4329,7 @@ mod tests {
             WRITE_BUDGET.with(|b| b.set(Some(records)));
             unsafe {
                 let rel = pg_sys::index_open(index_oid(), pg_sys::RowExclusiveLock as i32);
-                let (mut idx, _, version) =
-                    crate::index::insert::load_mutable_from_disk(rel, 4, DIM);
+                let (mut idx, _, _) = crate::index::insert::load_mutable_from_disk(rel, 4, DIM);
                 pg_sys::index_close(rel, pg_sys::RowExclusiveLock as i32);
                 let v: Vec<f32> = (0..DIM).map(|j| ((j * j) as f32 * 0.7).sin()).collect();
                 let v = crate::kernels::normalise_to_vec(&v);
@@ -4370,7 +4339,6 @@ mod tests {
                     bit_width: 4,
                     dim: DIM as i32,
                     n_vectors: idx.len() as i64,
-                    version: version + 1,
                     live_ids: idx.slot_to_id().to_vec(),
                     touched_ids: vec![tid],
                     touched_subxacts: vec![1],

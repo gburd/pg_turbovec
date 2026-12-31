@@ -1418,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "pg_turbovec"
-version = "2.18.0"
+version = "2.19.0"
 dependencies = [
  "criterion",
  "gemm",
@@ -1430,6 +1430,7 @@ dependencies = [
  "rand 0.8.8",
  "rand_chacha",
  "rayon",
+ "rustc-hash",
  "serde",
  "serde_json",
  "turbovec",
@@ -2362,7 +2363,7 @@ checksum = "06bdbd8cfc056b8d2e2e85f29b56a3bdbecb527cef81eb39e3e7b98af4652770"
 [[package]]
 name = "turbovec"
 version = "1.1.2"
-source = "git+https://github.com/gburd/turbovec.git?rev=e3d6bb559f611625df9d29c0a0c71abc9460d77a#e3d6bb559f611625df9d29c0a0c71abc9460d77a"
+source = "git+https://github.com/gburd/turbovec.git?rev=0c6ca16e072ad41b3103e4483bff8e02addc369e#0c6ca16e072ad41b3103e4483bff8e02addc369e"
 dependencies = [
  "ordered-float",
  "rand 0.8.8",

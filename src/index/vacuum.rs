@@ -179,7 +179,7 @@ unsafe fn ambulkdelete_relfile(
     // future REINDEX compacts the dead space.
     // A 1-bit index does the same: it has no scales chain to swap in.
     if tombstoning {
-        let next_version = meta.am_version.saturating_add(1);
+        let next_version = relfile::next_am_version(Some(meta.am_version));
         let total_dead = tombstone_dead(index, &meta, &dead_slots, next_version);
         // n_vectors is unchanged (dead rows stay on disk as
         // tombstones); report the live count for the planner.
@@ -242,7 +242,7 @@ unsafe fn ambulkdelete_relfile(
         // the next pass still see a consistent table at every point.
         // Each step gets its own version: on a standby, a reader can cache
         // the state between two of them.
-        version = version.saturating_add(1);
+        version = relfile::next_am_version(Some(version));
         relfile::swap_remove_slot_and_shrink(index, &meta, last, s, last, version);
         alive -= 1;
         // TEST-ONLY: simulate a cancel landing mid-loop. The swap-remove

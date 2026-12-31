@@ -34,7 +34,7 @@ at the same recall in the runs below.
 | your case | use |
 |---|---|
 | about 1M rows or more, R@10 target up to about 0.95 | `lists` near `sqrt(n)`, and 64 to 128 probes |
-| R@10 target of 0.98 or more | flat: IVF measured between 14 % faster and 12 % slower |
+| R@10 target of 0.98 or more | flat: at 1M rows IVF measured between 14 % faster and 15 % slower |
 | well below 1M rows | flat: IVF saved 10 to 12 % at 250k rows and took ten times as long to build |
 | index larger than memory | 2 or more bits with `lists`: a 1-bit index is always loaded whole |
 
@@ -308,8 +308,9 @@ Graviton4 flat was faster at every target
   10 of the 32 CPUs against 1.  Since 2.14.0 every scan uses one thread by
   default, which narrows the gap, and 2.11.0 made 2-bit and 4-bit scans faster
   on some CPUs, which widens it.  Nobody has measured the result.
-- Recall at today's default window.  The runs set the window by hand or used the
-  old default, `dim`; none used 512.
+- Recall at today's default window of 512, except at 512 dimensions, where it was
+  0.947 at depth 10 and 0.737 at depth 100.  The other runs set the window by
+  hand or used the old default, `dim`.
 - The effect of table size.  The 250k and 1M datasets come from different
   models, so a difference between runs A and B can come from either.  Nothing
   covers a 1-bit index of more than 1M rows.

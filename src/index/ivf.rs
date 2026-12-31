@@ -368,6 +368,9 @@ pub const GRAPH_MIN_LISTS: usize = 4096;
 /// centroid counts this targets (thousands, not millions).
 pub const GRAPH_DEGREE: usize = 16;
 
+/// One in this many cells is a starting point of every search.
+const GRAPH_ENTRY_STRIDE: usize = 16;
+
 /// A small fixed-out-degree graph over the coarse centroids
 /// themselves (Phase G-1, "SPANN-lite" / minimum-viable-graph per
 /// ). Turns coarse-cell selection from
@@ -403,9 +406,11 @@ pub struct CentroidGraph {
     /// cell's range; not distance-sorted — [`graph_probe`] scores
     /// them itself).
     neighbors: Vec<u32>,
-    /// The lowest cell of every connected component, ascending.  Centroids in
-    /// tight, far apart groups have no edges between the groups.
-    entries: Vec<u32>,
+    /// Where to start a search of each connected component: every
+    /// [`GRAPH_ENTRY_STRIDE`]th of its cells.  Centroids in tight, far apart
+    /// groups have no edges between the groups, or few enough for a search
+    /// that starts far away to miss one.
+    entries: Vec<Vec<u32>>,
 }
 
 impl CentroidGraph {
@@ -444,7 +449,7 @@ pub fn build_centroid_graph(centroids: &[f32], lists: usize, dim: usize) -> Cent
         return CentroidGraph {
             offsets: vec![0u32; lists + 1],
             neighbors: Vec::new(),
-            entries: (0..lists as u32).collect(),
+            entries: (0..lists as u32).map(|c| vec![c]).collect(),
         };
     }
 
@@ -503,16 +508,21 @@ pub fn build_centroid_graph(centroids: &[f32], lists: usize, dim: usize) -> Cent
         if reached[c] {
             continue;
         }
-        graph.entries.push(c as u32);
         reached[c] = true;
-        let mut open = vec![c];
-        while let Some(at) = open.pop() {
-            for &nb in graph.neighbors_of(at) {
+        let mut cells = vec![c as u32];
+        let mut next = 0;
+        while next < cells.len() {
+            for &nb in graph.neighbors_of(cells[next] as usize) {
                 if !std::mem::replace(&mut reached[nb as usize], true) {
-                    open.push(nb as usize);
+                    cells.push(nb);
                 }
             }
+            next += 1;
         }
+        cells.sort_unstable();
+        graph
+            .entries
+            .push(cells.into_iter().step_by(GRAPH_ENTRY_STRIDE).collect());
     }
     graph
 }
@@ -542,7 +552,7 @@ fn graph_beam(nprobe: usize) -> usize {
 /// Greedy graph search for the `nprobe` nearest cells to
 /// `query_rotated`, navigating [`CentroidGraph`] instead of scanning
 /// every centroid ([`coarse_probe`]'s `O(lists*dim)`). Classic
-/// beam-search graph traversal (Vamana/HNSW-lite): start at `entry`,
+/// beam-search graph traversal (Vamana/HNSW-lite): start at `entries`,
 /// maintain a bounded max-heap of the best `ef` candidates seen and a
 /// min-heap of unvisited candidates to expand, and stop once
 /// expanding the closest remaining candidate can no longer improve
@@ -555,7 +565,7 @@ fn graph_beam(nprobe: usize) -> usize {
 /// entry point always visits cells in the same order and returns the
 /// same result (no query-time parallelism, no hash-map iteration).
 ///
-/// `entry` must be `< lists`; only cells connected to it are found. `ef` is `(nprobe * GRAPH_EF_MULTIPLIER).max(GRAPH_EF_FLOOR)`,
+/// Only cells connected to one of `entries` are found. `ef` is `(nprobe * GRAPH_EF_MULTIPLIER).max(GRAPH_EF_FLOOR)`,
 /// clamped to `lists`.
 pub fn graph_probe(
     graph: &CentroidGraph,
@@ -564,7 +574,7 @@ pub fn graph_probe(
     dim: usize,
     query_rotated: &[f32],
     nprobe: usize,
-    entry: u32,
+    entries: &[u32],
 ) -> Vec<u32> {
     debug_assert_eq!(centroids.len(), lists * dim);
     debug_assert_eq!(query_rotated.len(), dim);
@@ -573,7 +583,6 @@ pub fn graph_probe(
         return Vec::new();
     }
     let ef = graph_beam(nprobe).min(lists);
-    let entry = (entry as usize).min(lists - 1);
 
     // (dist, id) ordering shared by every heap below: ascending
     // distance, ties toward the lower id. `Candidate` wraps a
@@ -605,20 +614,27 @@ pub fn graph_probe(
     let dist_to = |c: usize| sq_dist(query_rotated, &centroids[c * dim..(c + 1) * dim]);
 
     let mut visited = vec![false; lists];
-    let entry_dist = dist_to(entry);
-    visited[entry] = true;
 
     // Min-heap of candidates to expand next: `Reverse` flips `Cand`'s
     // ascending-distance `Ord` into a min-heap on `BinaryHeap`.
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
     let mut to_visit: BinaryHeap<Reverse<Cand>> = BinaryHeap::new();
-    to_visit.push(Reverse(Cand(entry_dist, entry as u32)));
 
     // Max-heap of the best `ef` results seen so far (so the top is
     // the CURRENT WORST of the kept set — cheap to evict).
     let mut results: BinaryHeap<Cand> = BinaryHeap::new();
-    results.push(Cand(entry_dist, entry as u32));
+    let mut starts: Vec<Cand> = entries
+        .iter()
+        .map(|&c| Cand(dist_to(c as usize), c))
+        .collect();
+    starts.sort_unstable();
+    starts.truncate(ef);
+    for start in starts {
+        visited[start.1 as usize] = true;
+        to_visit.push(Reverse(start));
+        results.push(start);
+    }
 
     while let Some(Reverse(cur)) = to_visit.pop() {
         // Stopping condition: once the result set is full (`ef`) and
@@ -695,7 +711,7 @@ pub fn coarse_probe_dispatch(
     let mut found: Vec<(f32, u32)> = g
         .entries
         .iter()
-        .flat_map(|&entry| graph_probe(g, centroids, lists, dim, query_rotated, nprobe, entry))
+        .flat_map(|cells| graph_probe(g, centroids, lists, dim, query_rotated, nprobe, cells))
         .map(|c| {
             let at = c as usize * dim;
             (sq_dist(query_rotated, &centroids[at..at + dim]), c)
@@ -3055,7 +3071,7 @@ mod tests {
                     *v = ((qseed >> 33) as f32 / (1u64 << 31) as f32) - 1.0;
                 }
                 let exact = coarse_probe(&centroids, lists, dim, &q, nprobe);
-                let via_graph = graph_probe(&graph, &centroids, lists, dim, &q, nprobe, 0);
+                let via_graph = graph_probe(&graph, &centroids, lists, dim, &q, nprobe, &[0]);
                 let exact_set: std::collections::HashSet<u32> = exact.iter().copied().collect();
                 let graph_set: std::collections::HashSet<u32> = via_graph.iter().copied().collect();
                 assert_eq!(
@@ -3079,8 +3095,8 @@ mod tests {
         let centroids = rand_centroids(0xDEADBEEF, lists, dim);
         let graph = build_centroid_graph(&centroids, lists, dim);
         let q = rand_centroids(0x1111_2222, 1, dim);
-        let r1 = graph_probe(&graph, &centroids, lists, dim, &q, 12, 0);
-        let r2 = graph_probe(&graph, &centroids, lists, dim, &q, 12, 0);
+        let r1 = graph_probe(&graph, &centroids, lists, dim, &q, 12, &[0]);
+        let r2 = graph_probe(&graph, &centroids, lists, dim, &q, 12, &[0]);
         assert_eq!(r1, r2, "graph_probe must be byte-deterministic");
     }
 
@@ -3093,9 +3109,9 @@ mod tests {
         let centroids = rand_centroids(0x9999, lists, dim);
         let graph = build_centroid_graph(&centroids, lists, dim);
         let q = vec![0.0f32; dim];
-        let all = graph_probe(&graph, &centroids, lists, dim, &q, 9999, 0);
+        let all = graph_probe(&graph, &centroids, lists, dim, &q, 9999, &[0]);
         assert_eq!(all.len(), lists);
-        let one = graph_probe(&graph, &centroids, lists, dim, &q, 0, 0);
+        let one = graph_probe(&graph, &centroids, lists, dim, &q, 0, &[0]);
         assert_eq!(one.len(), 1);
     }
 

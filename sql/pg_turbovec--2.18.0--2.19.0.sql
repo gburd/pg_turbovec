@@ -14,7 +14,8 @@ CREATE FUNCTION forget_index_handler(oid) RETURNS void
     LANGUAGE c STRICT;
 SELECT forget_index_handler(c.oid)
   FROM pg_catalog.pg_class c JOIN pg_catalog.pg_am a ON a.oid = c.relam
- WHERE a.amname = 'turbovec';
+ WHERE a.amname = 'turbovec'
+ ORDER BY c.oid;  -- as the planner locks them
 DROP FUNCTION forget_index_handler(oid);
 
 -- Filter column: range conditions, and the timestamp types.

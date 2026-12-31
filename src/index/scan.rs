@@ -1706,7 +1706,8 @@ unsafe fn try_refill(scan: pg_sys::IndexScanDesc, opaque: *mut ScanOpaque) -> bo
     let max_scan = (crate::guc::MAX_SCAN_TUPLES.get() as usize).max(1);
     // Hard ceiling on k: never look past the live corpus, never past
     // the max_scan_tuples budget.
-    let k_ceiling = n_live.min(max_scan);
+    let (_, _, _, dups) = crate::index::options::read((*scan).indexRelation);
+    let k_ceiling = n_live.min(max_scan.saturating_mul(dups.max(1) as usize));
     let old_k = (*opaque).current_k;
 
     // IVF path: widen the probe set, then re-run the cell-restricted

@@ -48,8 +48,7 @@ src/index/
 ├── cost.rs        # amcostestimate
 ├── validate.rs    # amvalidate
 ├── ivf.rs         # IVF coarse quantizer (k-means, cell directory)
-├── onebit.rs      # 1-bit centered sign-BQ codec
-└── graph.rs       # Vamana graph kind (DEPRECATED v2.5.0)
+└── onebit.rs      # 1-bit centered sign-BQ codec
 ```
 
 > **The `opclass.rs` / `persist.rs` files and the `turbovec.am_storage` side

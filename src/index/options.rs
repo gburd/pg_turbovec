@@ -8,7 +8,7 @@
 //! | `dim`       | int  | 0 (auto-detect from first row)     | {0} ∪ ((>0) ∧ multiple of 8) |
 //! | `lists`     | int  | 0 (flat; v3-equivalent)            | 0..=1_000_000 |
 //! | `assign_dups` | int | 1 (single assignment)             | 1..=4 |
-//! | `graph`     | bool | false (flat; not a graph index)   | – |
+//! | `graph`     | bool | false (accepted, no effect)       | – |
 //!
 //! `lists` is the IVF coarse-cell count (`nlist`). `0` (the default)
 //! keeps the flat layout — byte-identical to the v3 wire format
@@ -33,13 +33,8 @@
 //! confirms it, and REINDEX cannot change it). `SELECT` is unaffected.
 //! Choose it only for corpora you rebuild rather than append to.
 //!
-//! `graph` (Phase G-2a, ) opts a
-//! build into the Vamana-style navigable-graph index kind
-//! (`KIND_GRAPH`, wire v6) instead of the flat/IVF layout — the
-//! analogue of how `lists = N` opts into IVF. `false` (the default)
-//! is the ordinary flat/IVF build, fully backward compatible.
-//! Mutually exclusive with `lists > 0` (validated below): a graph
-//! index is never IVF-backed.
+//! `graph` selected an index kind that 2.18.0 removed.  It stays valid so that
+//! dumps restore and existing indexes can be REINDEXed.
 //!
 //! The reloption byte payload is owned by Postgres and read back via
 //! `IndexRelationGetReloptions`. We use `add_local_int_reloption` /
@@ -61,8 +56,7 @@ pub(crate) struct TurbovecRelopts {
     pub lists: i32,
     /// IVF-4a soft-assignment multiplicity (M); 1 = single assignment.
     pub assign_dups: i32,
-    /// Phase G-2a: build a Vamana graph index (`KIND_GRAPH`) instead
-    /// of flat/IVF. `false` = ordinary flat/IVF build (default).
+    /// No effect; see the module documentation.
     pub graph: bool,
 }
 
@@ -138,7 +132,7 @@ pub(crate) unsafe extern "C-unwind" fn amoptions(
         pg_sys::add_bool_reloption(
             RELOPT_KIND,
             c"graph".as_ptr(),
-            c"Build a Vamana-style navigable-graph index (KIND_GRAPH) instead of flat/IVF. Mutually exclusive with lists>0.".as_ptr(),
+            c"No effect; graph indexes were removed in 2.18.0.".as_ptr(),
             false,
             pg_sys::AccessExclusiveLock as i32,
         );
@@ -204,15 +198,6 @@ pub(crate) unsafe extern "C-unwind" fn amoptions(
                 o.bit_width
             );
         }
-        if o.bit_width == 1 && o.graph {
-            // The 1-bit sign-BQ scan kernel (Hamming coarse + heap
-            // rerank) is a flat/IVF code path; the graph (Vamana) kind
-            // has not been wired for it yet. Reject rather than build a
-            // graph index whose scorer silently ignores the 1-bit codes.
-            pgrx::error!(
-                "turbovec: bit_width = 1 (binary quantization) is not yet supported with graph = true; use bit_width >= 2 for a graph index, or bit_width = 1 for a flat/IVF index"
-            );
-        }
         if o.dim != 0 && (o.dim <= 0 || o.dim % 8 != 0) {
             pgrx::error!(
                 "turbovec: dim must be 0 (auto) or a positive multiple of 8 (got {})",
@@ -233,40 +218,13 @@ pub(crate) unsafe extern "C-unwind" fn amoptions(
                 o.assign_dups
             );
         }
-        if o.graph && o.lists > 0 {
-            pgrx::error!(
-                "turbovec: graph = true is mutually exclusive with lists > 0 (a graph index is never IVF-backed)"
-            );
-        }
         if o.graph {
-            // DEPRECATED in v2.5.0, build path removed in a later release.
-            //
-            // The graph kind was added (v1.23.0, Phase G-2a) to chase
-            // HNSW's query latency while keeping TurboQuant's storage
-            // compression. Measured at MATCHED RECALL it does not deliver:
-            // its apparent sublinearity holds only at iso-BEAM, and once
-            // recall is held equal the lines diverge rather than cross.
-            // At GIST-10M/960d, R@10 >= 0.98 is reachable by IVF
-            // (28.4 ms/q, qps@8 161) and by flat (34.2 ms, 31) but NOT by
-            // the graph at any setting (ceiling 0.873 at 181 ms). It also
-            // loses on build time (57-90x), storage, and has no
-            // out-of-core path. It is IVF, not the graph, that beats
-            // flat's O(n) wall.
-            //
-            // WARNING (not ERROR) so existing indexes and scripts keep
-            // working through the deprecation window; the build path is
-            // scheduled for removal, with DECODE retained one further
-            // release so a stale graph index fails loudly with a REINDEX
-            // hint rather than silently.
             pgrx::ereport!(
                 pgrx::PgLogLevel::WARNING,
                 pgrx::PgSqlErrorCode::ERRCODE_WARNING_DEPRECATED_FEATURE,
-                "turbovec: WITH (graph = true) is deprecated and will be removed",
-                "At matched recall the graph kind is slower and less accurate than \
-                 the default flat index below ~1M vectors and than WITH (lists = N) \
-                 (IVF) at scale, and it has no out-of-core path. Use the default \
-                 (flat) for small corpora, or WITH (lists = N) for large ones. \
-                 See docs/PARITY_GAPS.md for the measured comparison."
+                "turbovec: the graph option has no effect",
+                "Graph indexes were removed in 2.18.0; the index is built without a graph. \
+                 Use WITH (lists = N) for large tables."
             );
         }
     }
@@ -276,13 +234,13 @@ pub(crate) unsafe extern "C-unwind" fn amoptions(
 
 /// Resolve effective options for a given index relation. Falls back
 /// to the GUC defaults when the relation has no reloptions set.
-/// Returns `(bit_width, dim, lists, assign_dups, graph)`.
-pub(crate) unsafe fn read(rel: pg_sys::Relation) -> (i32, i32, i32, i32, bool) {
+/// Returns `(bit_width, dim, lists, assign_dups)`.
+pub(crate) unsafe fn read(rel: pg_sys::Relation) -> (i32, i32, i32, i32) {
     let raw = (*rel).rd_options as *const TurbovecRelopts;
     if raw.is_null() {
-        (guc::BIT_WIDTH_DEFAULT.get(), 0, 0, 1, false)
+        (guc::BIT_WIDTH_DEFAULT.get(), 0, 0, 1)
     } else {
         let o = &*raw;
-        (o.bit_width, o.dim, o.lists, o.assign_dups, o.graph)
+        (o.bit_width, o.dim, o.lists, o.assign_dups)
     }
 }

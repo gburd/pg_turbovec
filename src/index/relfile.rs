@@ -166,6 +166,63 @@ pub(crate) fn is_retired_id(id: u64) -> bool {
     id & RETIRED_ID_BIT != 0
 }
 
+/// True when `slot` holds no row: VACUUM tombstoned it, or it was retired.
+pub(crate) fn is_dead_slot(slot: usize, id: u64, tombstones: &[u8]) -> bool {
+    is_retired_id(id)
+        || tombstones
+            .get(slot / 8)
+            .is_some_and(|b| b >> (slot % 8) & 1 == 1)
+}
+
+/// Turn a former graph index into an ordinary flat one: retire its
+/// tombstoned slots, then drop the bitmap and the graph chain.  Returns the
+/// meta page written.
+///
+/// Flat indexes have no bitmap, and VACUUM (also that of 2.17.2) moves their
+/// rows without looking for one.  It removes retired slots.
+///
+/// # Safety
+/// Caller must hold the exclusive rewrite lock and have read `meta`, `ids` and
+/// `tombstones` under it.
+pub(crate) unsafe fn retire_tombstoned(
+    rel: pg_sys::Relation,
+    meta: &MetaPageData,
+    ids: &[u64],
+    tombstones: &[u8],
+) -> MetaPageData {
+    let bytes: Vec<u8> = ids
+        .iter()
+        .enumerate()
+        .flat_map(|(slot, &id)| {
+            let dead = is_dead_slot(slot, id, tombstones);
+            if dead { retired_id(slot) } else { id }.to_le_bytes()
+        })
+        .collect();
+    write_chain_at(
+        rel,
+        meta.ids_first,
+        &bytes,
+        std::mem::size_of::<u64>() as u32,
+        meta.rows_per_ids_page,
+        meta.n_vectors,
+    );
+    let flat = MetaPageData {
+        kind: crate::index::page::KIND_SINGLE,
+        am_version: meta.am_version.saturating_add(1),
+        graph_first: 0,
+        graph_count: 0,
+        graph_offsets_bytes: 0,
+        graph_neighbors_bytes: 0,
+        graph_entry_point: 0,
+        tombstone_first: 0,
+        tombstone_count: 0,
+        tombstone_bytes: 0,
+        ..*meta
+    };
+    write_meta(rel, &flat);
+    flat
+}
+
 /// Take the shared side of the relfile-rewrite lock (a reader
 /// reconstructing the in-memory index from the chains). Released
 /// by [`unlock_relfile_read`].
@@ -903,9 +960,7 @@ pub(crate) unsafe fn write_full_bq_ivf(
 /// SAME rewrite (pass `&[]` when there is none). This is load-bearing:
 /// [`crate::index::page::MetaPageData::plan_bq`] plans a fresh meta with
 /// the tombstone fields zeroed, so a rewrite that dropped the bitmap
-/// would silently RESURRECT every VACUUM-deleted row — the M2 bug the
-/// graph kind fixed in v2.1.0 via
-/// `write_full_with_prepared_graph_and_tombstones`.
+/// would silently RESURRECT every VACUUM-deleted row.
 ///
 /// `degraded_lists` is non-zero only when an IVF+BQ index is being
 /// rewritten WITHOUT its cell metadata (the `aminsert` path): it
@@ -1106,7 +1161,6 @@ pub(crate) unsafe fn write_full(
         scales,
         slot_to_id,
         am_version,
-        None,
         None,
         None,
         /*degraded_lists=*/ 0,
@@ -1658,7 +1712,7 @@ pub(crate) unsafe fn reconcile_and_write_flush(
         }
     };
     let n_vectors = image.ids.len() as u64;
-    let (out_codes, out_scales, out_ids) = (image.codes, image.scales, image.ids);
+    let (out_codes, out_scales, mut out_ids) = (image.codes, image.scales, image.ids);
 
     // Phase Z5: decide between carrying the cell layout forward (delta) and
     // dropping it (degrade to flat, pre-Z5 behaviour).
@@ -1698,6 +1752,16 @@ pub(crate) unsafe fn reconcile_and_write_flush(
     // slots `[0, disk_n)`.  A slot this transaction wrote its own row into is
     // live again, a retired slot is dead, and appended slots are live (0).
     let mut tombstones = disk_tombstones;
+    if !disk_meta.is_some_and(|m| m.index_was_ivf()) {
+        // Only a former graph index has a bitmap here; see `retire_tombstoned`.
+        let touched: std::collections::HashSet<u64> = touched_ids.iter().copied().collect();
+        for (slot, id) in out_ids.iter_mut().enumerate() {
+            if is_dead_slot(slot, *id, &tombstones) && !touched.contains(id) {
+                *id = retired_id(slot);
+            }
+        }
+        tombstones.clear();
+    }
     if image.retired.is_empty() && tombstones.iter().all(|&b| b == 0) {
         tombstones.clear();
     } else {
@@ -1724,11 +1788,11 @@ pub(crate) unsafe fn reconcile_and_write_flush(
         am_version,
         Some(prepared),
         ivf_carry,
-        None,
         (!tombstones.is_empty()).then_some(tombstones.as_slice()),
         degraded_lists,
-        // Every slot rewritten or retired here carries the TID of a row this
-        // transaction inserted, so no committed row lives in it.
+        // No committed row lives in a slot rewritten or retired here: it
+        // carries the TID of a row this transaction inserted, or the current
+        // meta page's bitmap says that it is dead.
         /*in_place=*/
         true,
     );
@@ -1789,20 +1853,6 @@ pub(crate) struct IvfParts<'a> {
     pub colbert: bool,
 }
 
-/// Phase G-2a graph parts, persisted by
-/// [`write_full_with_prepared_graph`] when an index is built
-/// `WITH (graph = true)`.
-///
-/// `offsets_bytes` / `neighbors_bytes` are the two concatenated CSR
-/// sub-chains produced by `graph::GraphAdjacency::encode_offsets` /
-/// `encode_neighbors`; `entry_point` is the slot id greedy search
-/// starts from (`graph::build_vamana`'s second return value).
-pub(crate) struct GraphParts<'a> {
-    pub offsets_bytes: &'a [u8],
-    pub neighbors_bytes: &'a [u8],
-    pub entry_point: u32,
-}
-
 /// High-level helper: write a fully-built `IdMapIndex` plus the
 /// prepared SIMD-blocked layout and inline codebook to the
 /// relation. Backends opening the resulting v2 index skip both
@@ -1835,7 +1885,6 @@ pub(crate) unsafe fn write_full_with_prepared(
         slot_to_id,
         am_version,
         Some(prepared),
-        None,
         None,
         /*degraded_lists=*/ 0,
     );
@@ -1875,100 +1924,7 @@ pub(crate) unsafe fn write_full_with_prepared_ivf(
         am_version,
         Some(prepared),
         Some(ivf),
-        None,
         /*degraded_lists=*/ 0,
-    );
-}
-
-/// High-level helper: same as [`write_full_with_prepared`] but also
-/// persists the v6 graph adjacency chain (Phase G-2a). The caller
-/// (the graph build path in `build.rs`) has already built the
-/// `IdMapIndex`/codes/scales/ids exactly as a flat build would (a
-/// graph node's vector storage is identical to a flat index's row)
-/// and separately run `graph::build_vamana` over the same corpus to
-/// get the adjacency + entry point.
-///
-/// # Safety
-///
-/// Same constraints as [`write_full`]: caller holds an exclusive
-/// relation lock.
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn write_full_with_prepared_graph(
-    rel: pg_sys::Relation,
-    bit_width: u8,
-    dim: u32,
-    n_vectors: u64,
-    packed_codes: &[u8],
-    scales: &[f32],
-    slot_to_id: &[u64],
-    am_version: u32,
-    prepared: PreparedParts<'_>,
-    graph: GraphParts<'_>,
-) {
-    write_full_inner(
-        rel,
-        bit_width,
-        dim,
-        n_vectors,
-        packed_codes,
-        scales,
-        slot_to_id,
-        am_version,
-        Some(prepared),
-        None,
-        Some(graph),
-        /*degraded_lists=*/ 0,
-    );
-}
-
-/// C1: [`write_full_with_prepared_graph`] that ALSO re-persists the
-/// per-slot tombstone bitmap in the SAME rewrite (one meta commit).
-///
-/// `insert_graph_row` must use this, not the two-write pair it used
-/// before (`write_full_with_prepared_graph` +
-/// `write_tombstones_and_meta`): the first write plans a fresh meta
-/// with NO tombstone chain, so between the two commits the on-disk
-/// index has silently forgotten every VACUUM delete, and a crash /
-/// cancel in that window un-tombstones them permanently. Pass an
-/// empty slice when the index has no tombstones.
-///
-/// # Safety
-/// Same constraints as [`write_full`]: caller holds an exclusive
-/// relation lock (and, for the C1 read-modify-write, the relfile
-/// rewrite lock across the whole read -> recompute -> write).
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn write_full_with_prepared_graph_and_tombstones(
-    rel: pg_sys::Relation,
-    bit_width: u8,
-    dim: u32,
-    n_vectors: u64,
-    packed_codes: &[u8],
-    scales: &[f32],
-    slot_to_id: &[u64],
-    am_version: u32,
-    prepared: PreparedParts<'_>,
-    graph: GraphParts<'_>,
-    tombstones: &[u8],
-) {
-    write_full_inner_with_tombstones(
-        rel,
-        bit_width,
-        dim,
-        n_vectors,
-        packed_codes,
-        scales,
-        slot_to_id,
-        am_version,
-        Some(prepared),
-        None,
-        Some(graph),
-        if tombstones.is_empty() {
-            None
-        } else {
-            Some(tombstones)
-        },
-        /*degraded_lists=*/ 0,
-        /*in_place=*/ false,
     );
 }
 
@@ -2009,7 +1965,6 @@ pub(crate) unsafe fn append_colbert(
             cell_dir_bytes: &cell_dir,
             colbert: true,
         }),
-        None,
         (!tombstones.is_empty()).then_some(tombstones),
         /*degraded_lists=*/ 0,
         /*in_place=*/ true,
@@ -2327,7 +2282,6 @@ pub(crate) unsafe fn write_full_empty_ivf_degraded(
         am_version,
         None,
         None,
-        None,
         lists,
     );
 }
@@ -2372,7 +2326,6 @@ unsafe fn write_full_inner(
     am_version: u32,
     prepared: Option<PreparedParts<'_>>,
     ivf: Option<IvfParts<'_>>,
-    graph: Option<GraphParts<'_>>,
     degraded_lists: u32,
 ) {
     write_full_inner_with_tombstones(
@@ -2386,7 +2339,6 @@ unsafe fn write_full_inner(
         am_version,
         prepared,
         ivf,
-        graph,
         None,
         degraded_lists,
         /*in_place=*/ false,
@@ -2398,14 +2350,7 @@ unsafe fn write_full_inner(
 /// page before the single meta write, so a crash can never land
 /// between "rows written" and "tombstones re-referenced".
 ///
-/// Before this, the graph insert path called
-/// `write_full_with_prepared_graph` (which plans a fresh meta with NO
-/// tombstone chain, silently un-referencing the bitmap) and then a
-/// SECOND `write_tombstones_and_meta` to put it back — two meta
-/// commits, with a window in between where the on-disk index has
-/// forgotten every VACUUM delete. `Some(bitmap)` folds both into one
-/// atomic-complete meta write; `None` preserves the previous
-/// behaviour for every other caller (which carries no tombstones).
+/// `None` is for callers that carry no tombstones.
 #[allow(clippy::too_many_arguments)]
 unsafe fn write_full_inner_with_tombstones(
     rel: pg_sys::Relation,
@@ -2418,7 +2363,6 @@ unsafe fn write_full_inner_with_tombstones(
     am_version: u32,
     prepared: Option<PreparedParts<'_>>,
     ivf: Option<IvfParts<'_>>,
-    graph: Option<GraphParts<'_>>,
     tombstones: Option<&[u8]>,
     degraded_lists: u32,
     in_place: bool,
@@ -2445,7 +2389,7 @@ unsafe fn write_full_inner_with_tombstones(
     // downgrade these to `debug_assert_eq!`. The insert-flush path
     // (`xact::flush_to_relfile`) now derives `n_vectors` from
     // `slot_to_id.len()` so it can't trip these; the guard stays as
-    // defense in depth for the build/IVF/graph callers.
+    // defense in depth for the build callers.
     assert_eq!(
         slot_to_id.len() as u64,
         n_vectors,
@@ -2459,8 +2403,7 @@ unsafe fn write_full_inner_with_tombstones(
 
     // v1.29.1 corruption fix #4 (LAST-LINE-OF-DEFENSE persist guard):
     // for the bijective flat/single kind (NOT IVF, whose soft-assign
-    // legitimately repeats ids across cells; NOT graph, whose
-    // slot_to_id is 0..n synthetic slot ids), a duplicate external id
+    // legitimately repeats ids across cells), a duplicate external id
     // OR an id-0 slot is exactly the reported corruption signature
     // ("id N appears in more than one slot"; a real CTID never encodes
     // to 0, so an id-0 slot is always zeroed trailing bytes). If any
@@ -2471,9 +2414,8 @@ unsafe fn write_full_inner_with_tombstones(
     // O(n) over the ids (a HashSet build) and runs once per whole-
     // relfile rewrite, dwarfed by the page I/O it guards.
     // ponytail: O(n) HashSet per flush; acceptable next to the ~200MB
-    // rewrite it guards. Skip for IVF/graph where dups/synthetic ids
-    // are legal.
-    if ivf.is_none() && graph.is_none() && n_vectors > 0 {
+    // rewrite it guards. Skip for IVF where dups are legal.
+    if ivf.is_none() && n_vectors > 0 {
         use std::collections::HashSet;
         let mut seen: HashSet<u64> = HashSet::with_capacity(slot_to_id.len());
         for (slot, &id) in slot_to_id.iter().enumerate() {
@@ -2570,35 +2512,8 @@ unsafe fn write_full_inner_with_tombstones(
         meta.lists = degraded_lists;
         meta.ivf_degraded = true;
     }
-    // v6 graph (Phase G-2a): lay the adjacency chain out after EVERY
-    // prior chain (including the IVF chains above, though a graph
-    // build never sets `lists > 0` in practice — `set_graph_chain`
-    // computes its offset from whatever chains preceded it, so this
-    // is correct either way) and stamp `kind = KIND_GRAPH` + bump
-    // `version` to 6. A `None` graph (the ordinary flat/IVF/ColBERT
-    // build) is a no-op here, leaving the meta unchanged.
-    // C1: the tombstone chain must be planned BEFORE the graph chain,
-    // because `set_graph_chain` derives `graph_first` from every prior
-    // chain's page count INCLUDING `tombstone_count` (and
-    // `write_tombstones_and_meta` symmetrically places the tombstone
-    // chain after `graph_count`). Only one of the two orders can be
-    // used consistently; the graph-last order is what a freshly built
-    // graph index already has on disk when it later gets vacuumed
-    // (build: no tombstones -> graph_first right after the row chains;
-    // vacuum: tombstone chain appended after graph_count). Re-persisting
-    // the tombstones here with the SAME "tombstones last" placement
-    // keeps every already-on-disk layout valid, so we plan the graph
-    // chain first and then append the tombstone chain after it.
-    if let Some(g) = &graph {
-        meta.set_graph_chain(
-            g.offsets_bytes.len() as u64,
-            g.neighbors_bytes.len() as u64,
-            g.entry_point,
-        );
-    }
-    // C1: plan the tombstone chain LAST (after the graph chain), the
-    // same position `write_tombstones_and_meta` uses, so the two paths
-    // agree on the layout and a re-persist never moves the chain.
+    // The tombstone chain comes LAST, where `write_tombstones_and_meta` puts
+    // it too, so a re-persist never moves the chain.
     let tombstone_buf: &[u8] = tombstones.unwrap_or(&[]);
     if !tombstone_buf.is_empty() {
         meta.tombstone_first = meta.layout_end();
@@ -2709,30 +2624,8 @@ unsafe fn write_full_inner_with_tombstones(
             }
         }
 
-        // v6 graph (Phase G-2a): adjacency chain, two concatenated
-        // flat byte sub-chains (offsets then neighbors). Only written
-        // when this is a graph build (the chain was planned by
-        // set_graph_chain above).
-        if let Some(g) = &graph {
-            if !g.offsets_bytes.is_empty() || !g.neighbors_bytes.is_empty() {
-                let mut combined =
-                    Vec::with_capacity(g.offsets_bytes.len() + g.neighbors_bytes.len());
-                combined.extend_from_slice(g.offsets_bytes);
-                combined.extend_from_slice(g.neighbors_bytes);
-                write_chain_at(
-                    rel,
-                    meta.graph_first,
-                    &combined,
-                    1,
-                    crate::index::page::PAYLOAD_BYTES as u32,
-                    combined.len() as u64,
-                );
-            }
-        }
-
-        // C1: the tombstone bitmap, in the SAME rewrite (before the
-        // single meta write), so a graph insert can never leave a
-        // window where the index has forgotten its VACUUM deletes.
+        // The tombstone bitmap, in the SAME rewrite (before the single meta
+        // write), so the index never forgets its VACUUM deletes.
         if !tombstone_buf.is_empty() {
             write_chain_at(
                 rel,
@@ -3296,8 +3189,7 @@ pub(crate) unsafe fn read_consistent<T>(
 /// Replay of an insert leaves every row a reader already follows in place,
 /// so most attempts can be kept: the test is that no chain moved and that
 /// the slots still hold the same ids.  What fails it is a VACUUM moving rows
-/// or a relocation.  A graph insert rewrites the links of earlier rows, so for
-/// a graph index the meta page must not have changed at all.
+/// or a relocation.
 ///
 /// After a few such failures, hold the meta page's content lock during the
 /// read: every record that changes rows a reader follows comes with or after a
@@ -3316,8 +3208,7 @@ unsafe fn read_consistent_in_recovery<T>(
         let value = read(&meta);
         let now = read_meta(rel)?;
         let same_rows = now == meta
-            || !meta.is_graph()
-                && now.n_vectors >= meta.n_vectors
+            || now.n_vectors >= meta.n_vectors
                 && now.same_layout(&meta)
                 && read_ids(rel, &meta) == ids;
         if same_rows {
@@ -3593,73 +3484,6 @@ pub(crate) unsafe fn read_cell_directory(
     Some(CellDirectory::decode(&bytes, lists))
 }
 
-/// Read the v6 graph adjacency chain (Phase G-2a) into a
-/// [`crate::index::graph::GraphAdjacency`]. Returns `None` for a
-/// non-graph index (`kind != KIND_GRAPH`) or an empty (0-row) graph
-/// build.
-///
-/// # Safety
-///
-/// Caller must hold a relation reference.
-pub(crate) unsafe fn read_graph_adjacency(
-    rel: pg_sys::Relation,
-    meta: &MetaPageData,
-) -> Option<crate::index::graph::GraphAdjacency> {
-    match try_read_graph_adjacency(rel, meta) {
-        Ok(g) => g,
-        Err(e) => error!("turbovec relfile: corrupt graph adjacency chain: {}", e),
-    }
-}
-
-/// Non-fatal counterpart of [`read_graph_adjacency`]: returns the
-/// decode failure as an `Err(reason)` instead of raising an ERROR.
-/// `Ok(None)` means "this index has no graph adjacency" (non-graph
-/// kind, or a 0-row graph build).
-///
-/// BUG#5: `turbovec_check` is a MONITORING function — it must be able
-/// to report `is_corrupt = true` with a reason on a malformed
-/// adjacency rather than blowing up the operator's health query. The
-/// scan/insert/vacuum paths keep the ERROR policy (they cannot
-/// continue with a broken graph), so both policies share this one
-/// decode implementation.
-pub(crate) unsafe fn try_read_graph_adjacency(
-    rel: pg_sys::Relation,
-    meta: &MetaPageData,
-) -> Result<Option<crate::index::graph::GraphAdjacency>, String> {
-    use crate::index::graph::GraphAdjacency;
-    if !meta.has_graph() {
-        return Ok(None);
-    }
-    let n = meta.n_vectors as usize;
-    let total_bytes = meta.graph_offsets_bytes + meta.graph_neighbors_bytes;
-    // Bound the chain against the physical relation BEFORE calling
-    // `read_chain`, which raises a hard ERROR on a past-EOF walk. A
-    // truncated/torn relfile is exactly the corruption this function
-    // must be able to REPORT.
-    let pages = MetaPageData::byte_pages_needed(total_bytes) as u64;
-    let nblk = nblocks(rel) as u64;
-    if meta.graph_first as u64 + pages > nblk {
-        return Err(format!(
-            "graph adjacency chain [blk {}, +{} pages] runs past the relation end ({} blocks)",
-            meta.graph_first, pages, nblk
-        ));
-    }
-    let combined = read_chain(
-        rel,
-        meta.graph_first,
-        1,
-        crate::index::page::PAYLOAD_BYTES as u32,
-        total_bytes,
-    );
-    debug_assert_eq!(combined.len(), total_bytes as usize);
-    let split = meta.graph_offsets_bytes as usize;
-    if split > combined.len() {
-        return Err("offsets_bytes exceeds chain length".to_string());
-    }
-    let (offsets_bytes, neighbors_bytes) = combined.split_at(split);
-    GraphAdjacency::decode(offsets_bytes, neighbors_bytes, n).map(Some)
-}
-
 /// Read the v4 E-2 tombstone bitmap (one bit per slot, LSB-first;
 /// bit set ⇒ slot is dead). Returns an empty vector when the index
 /// has no tombstone chain (`tombstone_bytes == 0`), i.e. nothing has
@@ -3861,64 +3685,12 @@ pub(crate) unsafe fn force_meta_set_degraded(rel: pg_sys::Relation) {
     pg_sys::UnlockReleaseBuffer(buf);
 }
 
-/// Test-only helper (BUG#5): overwrite one `u32` inside the persisted
-/// graph adjacency chain, simulating a torn write / the C1
-/// concurrent-insert corruption. `word_index` counts `u32`s from the
-/// START of the chain, so `0..=n` addresses the offsets sub-array and
-/// `n + 1 + e` addresses neighbor edge `e`. Returns the previous
-/// value.
-///
-/// The chain is a flat byte chain (stride 1, `PAYLOAD_BYTES` per
-/// page) starting at `meta.graph_first`, so the target byte offset is
-/// split into (page, offset-within-page) the same way `read_chain` /
-/// `write_chain_at` walk it. A `u32` can straddle a page boundary, so
-/// the write is done byte-by-byte.
-///
-/// # Safety
-///
-/// Caller must hold an exclusive relation lock. Only compiled into
-/// the cargo-test / pgrx-test build — nothing in the shipped binary
-/// can corrupt an adjacency on purpose.
-#[cfg(any(test, feature = "pg_test"))]
-pub(crate) unsafe fn force_corrupt_graph_word(
-    rel: pg_sys::Relation,
-    meta: &MetaPageData,
-    word_index: usize,
-    value: u32,
-) -> u32 {
-    let total_bytes = (meta.graph_offsets_bytes + meta.graph_neighbors_bytes) as usize;
-    let start = word_index * 4;
-    assert!(
-        start + 4 <= total_bytes,
-        "force_corrupt_graph_word: word {word_index} is past the chain ({total_bytes} bytes)"
-    );
-    let payload = crate::index::page::PAYLOAD_BYTES;
-    let new = value.to_le_bytes();
-    let mut old = [0u8; 4];
-    for i in 0..4 {
-        let byte_off = start + i;
-        let blkno = meta.graph_first + (byte_off / payload) as u32;
-        let within = byte_off % payload;
-        let buf = read_block(rel, blkno, /*exclusive=*/ true);
-        let state = pg_sys::GenericXLogStart(rel);
-        let page =
-            pg_sys::GenericXLogRegisterBuffer(state, buf, pg_sys::GENERIC_XLOG_FULL_IMAGE as i32);
-        let p = page.cast::<u8>().add(PAGE_HEADER_BYTES + within);
-        old[i] = *p;
-        *p = new[i];
-        pg_sys::GenericXLogFinish(state);
-        pg_sys::UnlockReleaseBuffer(buf);
-    }
-    u32::from_le_bytes(old)
-}
-
 /// Test-only: overwrite one f32 of the persisted `scales` chain and
 /// return the previous value, so a `#[pg_test]` can prove
 /// `turbovec_check()` DETECTS a scan-fatal scales fault (the
 /// 2026-09-05 field report: an IVF index whose only damaged region was
 /// the scales chain failed 100% of scans while the checker said
-/// `is_corrupt = false`). Straddles page boundaries a byte at a time,
-/// like [`force_corrupt_graph_word`].
+/// `is_corrupt = false`). Straddles page boundaries a byte at a time.
 ///
 /// # Safety
 /// Caller must hold an exclusive-enough relation lock; this WRITES pages.
@@ -4285,10 +4057,6 @@ mod tests {
                     m.rows_per_codes_page,
                     m.n_vectors,
                 );
-                if m.is_graph() {
-                    let adjacency = read_graph_adjacency(rel, m).expect("adjacency");
-                    adjacency.validate(m.graph_entry_point).expect("graph");
-                }
                 if m.is_bq() {
                     assert_eq!(read_bq_mean(rel, m).len(), DIM);
                 } else {
@@ -4301,7 +4069,7 @@ mod tests {
             let stride = meta.stride_bytes as usize;
             let mut out: std::collections::HashMap<u64, Vec<u8>> = Default::default();
             for (slot, id) in ids.iter().enumerate() {
-                if dead.get(slot / 8).is_none_or(|b| b >> (slot % 8) & 1 == 0) {
+                if !is_dead_slot(slot, *id, &dead) {
                     out.entry(*id)
                         .or_default()
                         .extend_from_slice(&codes[slot * stride..(slot + 1) * stride]);
@@ -4382,18 +4150,16 @@ mod tests {
             insert(1_000 * round..1_000 * round + step * 8, colbert);
             crate::xact::flush_pending();
         }
-        if !with.contains("graph") {
-            let dead: HashSet<u64> = heap_tids().into_iter().take(40).collect();
-            for tid in &dead {
-                let (block, offset) = pgrx::itemptr::u64_to_item_pointer_parts(*tid);
-                Spi::run(&format!(
-                    "DELETE FROM t_int WHERE ctid = '({block},{offset})'"
-                ))
-                .unwrap();
-            }
-            vacuum(&dead);
-            cut_off_everywhere(&format!("{with}, after VACUUM"), 10_000, step, colbert);
+        let dead: HashSet<u64> = heap_tids().into_iter().take(40).collect();
+        for tid in &dead {
+            let (block, offset) = pgrx::itemptr::u64_to_item_pointer_parts(*tid);
+            Spi::run(&format!(
+                "DELETE FROM t_int WHERE ctid = '({block},{offset})'"
+            ))
+            .unwrap();
         }
+        vacuum(&dead);
+        cut_off_everywhere(&format!("{with}, after VACUUM"), 10_000, step, colbert);
         assert!(longest >= 3, "the writes were too short to test: {longest}");
     }
 
@@ -4423,34 +4189,171 @@ mod tests {
     }
 
     #[pg_test]
-    fn an_interrupted_write_keeps_a_graph_index() {
-        stop_every_write("bit_width = 4, graph = true", 126, 2);
-    }
-
-    #[pg_test]
     fn an_interrupted_write_keeps_a_colbert_index() {
         stop_every_write("bit_width = 4, lists = 4", 315, 2);
     }
 
-    /// The reused-TID path writes in place: stop it at every record too.
-    #[pg_test]
-    fn an_interrupted_write_of_a_reused_tid_leaves_the_index_as_it_was() {
-        Spi::run("SET search_path = public, turbovec; SET client_min_messages = error").unwrap();
+    /// `t_int` with an index as 2.17.2 left a graph index: a chain after the
+    /// ids, a bitmap with the rows `dead` vacuumed, and a retired slot (row 9).
+    /// Returns the TIDs of the vacuumed rows.
+    fn old_graph_index(dead: std::ops::Range<i64>) -> Vec<u64> {
+        Spi::run("SET search_path = public, turbovec; SET enable_seqscan = off").unwrap();
         Spi::run("CREATE TABLE t_int (id bigint, emb turbovec.vector)").unwrap();
-        insert(1..401, false);
-        Spi::run(
-            "CREATE INDEX t_int_idx ON t_int USING turbovec (emb vec_cosine_ops) \
-             WITH (bit_width = 4, lists = 8)",
+        insert(1..301, false);
+        Spi::run("CREATE INDEX t_int_idx ON t_int USING turbovec (emb vec_cosine_ops)").unwrap();
+        let (vacuumed, moved): (Vec<u64>, u64) = (dead.clone().map(tid).collect(), tid(9));
+        unsafe {
+            let rel = pg_sys::index_open(index_oid(), pg_sys::RowExclusiveLock as i32);
+            let mut m = read_meta(rel).unwrap();
+            m.set_graph_chain((m.n_vectors + 1) * 4, m.n_vectors * 32 * 4, 0);
+            extend_to(rel, m.layout_end());
+            let mut ids = read_ids(rel, &m);
+            let mut bitmap = vec![0u8; ids.len().div_ceil(8)];
+            for (slot, id) in ids.iter_mut().enumerate() {
+                if *id == moved {
+                    *id = retired_id(slot);
+                }
+                if is_retired_id(*id) || vacuumed.contains(id) {
+                    bitmap[slot / 8] |= 1 << (slot % 8);
+                }
+            }
+            let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+            write_chain_at(
+                rel,
+                m.ids_first,
+                &bytes,
+                8,
+                m.rows_per_ids_page,
+                m.n_vectors,
+            );
+            write_tombstones_and_meta(rel, &m, &bitmap, m.am_version + 1);
+            pg_sys::index_close(rel, pg_sys::RowExclusiveLock as i32);
+        }
+        Spi::run(&format!(
+            "DELETE FROM t_int WHERE id = 9 OR id >= {} AND id < {}",
+            dead.start, dead.end
+        ))
+        .unwrap();
+        crate::cache::invalidate_all();
+        vacuumed
+    }
+
+    fn tid(id: i64) -> u64 {
+        let t: Option<pg_sys::ItemPointerData> =
+            Spi::get_one(&format!("SELECT ctid FROM t_int WHERE id = {id}")).unwrap();
+        pgrx::itemptr::item_pointer_to_u64(t.unwrap())
+    }
+
+    /// Kind and health, one live entry per table row, and every row its own
+    /// nearest neighbour.
+    fn check_flat(what: &str, kind: &str) {
+        crate::cache::invalidate_all();
+        let got: (Option<String>, Option<bool>) = Spi::get_two(
+            "SELECT kind, is_corrupt FROM turbovec.turbovec_check('t_int_idx'::regclass)",
         )
         .unwrap();
-        let tid: pg_sys::ItemPointerData =
-            Spi::get_one("DELETE FROM t_int WHERE id = 200 RETURNING ctid")
-                .unwrap()
-                .unwrap();
-        let tid = pgrx::itemptr::item_pointer_to_u64(tid);
-        vacuum(&HashSet::from([tid]));
+        assert_eq!(got, (Some(kind.into()), Some(false)), "{what}");
+        let live: HashSet<u64> = live_codes().into_keys().collect();
+        assert_eq!(live, heap_tids(), "{what}: live entries and table rows");
+        let lost: Option<i64> = Spi::get_one(
+            "SELECT count(*) FROM t_int b WHERE (SELECT x.id FROM t_int x \
+              ORDER BY x.emb <=> b.emb LIMIT 1) IS DISTINCT FROM b.id",
+        )
+        .unwrap();
+        assert_eq!(lost, Some(0), "{what}: rows not found by their own vector");
+    }
+
+    fn delete_and_vacuum(ids: &[i64]) {
+        let gone: HashSet<u64> = ids.iter().map(|&id| tid(id)).collect();
+        Spi::run(&format!(
+            "DELETE FROM t_int WHERE id = ANY(ARRAY{ids:?}::bigint[])"
+        ))
+        .unwrap();
+        vacuum(&gone);
+    }
+
+    /// The first insert makes an old graph index an ordinary flat one, without
+    /// a bitmap: VACUUM, also that of 2.17.2, moves the rows of a flat index.
+    #[pg_test]
+    fn an_old_graph_index_becomes_flat_at_the_first_insert() {
+        old_graph_index(20..80);
+        check_flat("before any write", "graph");
+        insert(1_000..1_050, false);
+        // Dead rows must not crowd out live ones in this transaction's copy.
+        let hits: Option<i64> = Spi::get_one(&format!(
+            "SELECT count(*) FROM (SELECT id FROM t_int ORDER BY emb <=> {} LIMIT 10) s",
+            vec_sql("50")
+        ))
+        .unwrap();
+        assert_eq!(hits, Some(10), "before the flush");
+        crate::xact::flush_pending();
+        check_flat("after an insert", "single");
+        let meta = unsafe {
+            let rel = pg_sys::index_open(index_oid(), pg_sys::AccessShareLock as i32);
+            let m = read_meta(rel).unwrap();
+            pg_sys::index_close(rel, pg_sys::AccessShareLock as i32);
+            m
+        };
+        assert_eq!((meta.tombstone_bytes, meta.graph_first), (0, 0));
+        delete_and_vacuum(&[1, 1_010, 300]);
+        check_flat("after VACUUM", "single");
+        assert_eq!(
+            Spi::get_one("SELECT n_vectors FROM turbovec.turbovec_check('t_int_idx'::regclass)"),
+            Spi::get_one::<i64>("SELECT count(*) FROM t_int"),
+            "VACUUM removed every dead slot"
+        );
+        insert(2_000..2_010, false);
+        crate::xact::flush_pending();
+        check_flat("after another insert", "single");
+    }
+
+    #[pg_test]
+    fn an_old_graph_index_becomes_flat_at_the_first_vacuum() {
+        old_graph_index(20..80);
+        delete_and_vacuum(&[1, 150, 300]);
+        check_flat("after VACUUM", "single");
+        insert(1_000..1_050, false);
+        crate::xact::flush_pending();
+        check_flat("after an insert", "single");
+    }
+
+    #[pg_test]
+    fn an_interrupted_write_keeps_an_old_graph_index() {
+        old_graph_index(20..80);
+        cut_off_everywhere("old graph index", 10_000, 90, false);
+    }
+
+    /// VACUUM first makes an old graph index flat, then removes the dead slots.
+    #[pg_test]
+    fn an_interrupted_vacuum_keeps_an_old_graph_index() {
+        old_graph_index(20..80);
+        for (records, kind) in [(0, "graph"), (1, "graph"), (2, "single")] {
+            WRITE_BUDGET.with(|b| b.set(Some(records)));
+            unsafe {
+                let rel = pg_sys::index_open(index_oid(), pg_sys::RowExclusiveLock as i32);
+                lock_relfile_write(rel);
+                let meta = read_meta(rel).unwrap();
+                let (ids, dead) = (read_ids(rel, &meta), read_tombstones(rel, &meta));
+                retire_tombstoned(rel, &meta, &ids, &dead);
+                unlock_relfile_write(rel);
+                pg_sys::index_close(rel, pg_sys::RowExclusiveLock as i32);
+            }
+            WRITE_BUDGET.with(|b| b.set(None));
+            check_flat(&format!("cut off after {records} records"), kind);
+        }
+        ABORT_SWAP_REMOVE_AFTER.with(|c| c.set(Some(1)));
+        vacuum(&HashSet::new());
+        ABORT_SWAP_REMOVE_AFTER.with(|c| c.set(None));
+        check_flat("cut off after removing one slot", "single");
+        delete_and_vacuum(&[1, 150, 300]);
+        check_flat("after a whole VACUUM", "single");
+    }
+
+    /// Insert a row at the TID of a vacuumed one and stop the write at every
+    /// record.  `slots` is the number of slots the index has afterwards.
+    fn stop_every_write_of_a_reused_tid(tid: u64, slots: i64) {
         let before = live_codes();
-        assert_eq!(before.len(), 399);
+        assert!(!before.contains_key(&tid), "setup: the slot is dead");
         for records in 0..50 {
             crate::cache::invalidate_all();
             WRITE_BUDGET.with(|b| b.set(Some(records)));
@@ -4479,23 +4382,45 @@ mod tests {
                 &format!("reused TID, cut off after {records} records"),
                 &before,
             );
-            if left != Some(0) {
-                assert!(
-                    live_codes().contains_key(&tid),
-                    "the new row is in the index"
-                );
-                let slots: Option<i64> = Spi::get_one(
+            let live = live_codes().contains_key(&tid);
+            assert!(
+                live || left == Some(0),
+                "the write finished without the new row"
+            );
+            if live {
+                assert!(records >= 3, "the write was too short to test: {records}");
+                let found: Option<i64> = Spi::get_one(
                     "SELECT n_vectors FROM turbovec.turbovec_check('t_int_idx'::regclass)",
                 )
                 .unwrap();
-                assert_eq!(
-                    slots,
-                    Some(401),
-                    "the new row is appended, not put in the old cell"
-                );
+                assert_eq!(found, Some(slots));
                 return;
             }
         }
         panic!("the write never finished");
+    }
+
+    /// The new row belongs to another cell, so it is appended.
+    #[pg_test]
+    fn an_interrupted_write_of_a_reused_tid_leaves_an_ivf_index_as_it_was() {
+        Spi::run("SET search_path = public, turbovec; SET client_min_messages = error").unwrap();
+        Spi::run("CREATE TABLE t_int (id bigint, emb turbovec.vector)").unwrap();
+        insert(1..401, false);
+        Spi::run(
+            "CREATE INDEX t_int_idx ON t_int USING turbovec (emb vec_cosine_ops) \
+             WITH (bit_width = 4, lists = 8)",
+        )
+        .unwrap();
+        let dead = tid(200);
+        delete_and_vacuum(&[200]);
+        stop_every_write_of_a_reused_tid(dead, 401);
+    }
+
+    /// The new row takes the dead slot over; it must not be retired with the
+    /// other dead ones.
+    #[pg_test]
+    fn an_interrupted_write_of_a_reused_tid_leaves_an_old_graph_index_as_it_was() {
+        let dead = old_graph_index(20..80);
+        stop_every_write_of_a_reused_tid(dead[5], 300);
     }
 }

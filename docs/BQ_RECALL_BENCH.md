@@ -294,9 +294,7 @@ earned its keep here precisely by being wrong in public.
 >
 > **`WITH (lists = N)` works with every `bit_width`, and always has.** 4-bit IVF
 > is the *original* IVF path — out-of-core end-to-end since v1.13.0 — and 2-bit
-> and 3-bit work too. The only `bit_width`/kind combination the code rejects is
-> `bit_width = 1` with `graph = true` (`options.rs`). Nothing about IVF is
-> gated on `bit_width`.
+> and 3-bit work too. Nothing about IVF is gated on `bit_width`.
 >
 > What is 1-bit-only is the **measured latency win** below. See § 0.6g for what
 > that means for a 4-bit user, and for the honest limits of what was measured.
@@ -533,9 +531,7 @@ so they are answered separately.
 
 **1. Is it supported?** **Yes, and it always has been.** `WITH (lists = N)`
 composes with every `bit_width`. 4-bit IVF is the *original* IVF path
-(out-of-core end-to-end since v1.13.0); 2-bit and 3-bit work as well. The only
-`bit_width`/kind combination the code rejects is `bit_width = 1` with
-`graph = true`. There is nothing to enable and nothing to wait for.
+(out-of-core end-to-end since v1.13.0); 2-bit and 3-bit work as well. There is nothing to enable and nothing to wait for.
 
 **2. Will it make your queries faster?** **No — now measured, not predicted.**
 `bit_width = 4` + `lists = 1024` was swept at 1M on 2026-09-11
@@ -811,7 +807,7 @@ wrong mechanism, and chasing that down is what surfaced the doc error.
 This is exactly the v2.2.0 failure mode: the graph kind's beam was
 `(candidate_count * 4).max(64)`, so `hi_dim_rerank = auto` bought it a
 3840-wide beam at 960-d that no documented knob named, cost 194 ms p50, and
-nobody knew (`docs/GRAPH_EF_BENCH.md` § 1).
+nobody knew (`docs/GRAPH_EF_BENCH.md` (at tag v2.17.2) § 1).
 
 The harness therefore:
 
@@ -861,7 +857,7 @@ work); each entry records which via `cost_basis`.
 This ordering is deliberate. Iso-*beam* comparisons made the graph kind look
 competitive while the iso-*recall* comparison showed flat beating it on both
 axes on both corpora, which is what got the kind deprecated in v2.5.0
-(`docs/GRAPH_EF_BENCH.md` § 5.2). **Do not repeat that. Publish the iso-recall
+(`docs/GRAPH_EF_BENCH.md` (at tag v2.17.2) § 5.2). **Do not repeat that. Publish the iso-recall
 table as the headline and the full curve as the appendix.**
 
 ### 4c. Iso-storage (a second run, not a second column)
@@ -909,7 +905,7 @@ single ratio.
   `query_set.provenance` + its caveat in the artefact either way.
 - **Ground truth is computed in-DB, by exact seqscan, with the SAME operator
   the index serves.** No BLAS, no `.npy`, no h5py. This is deliberate: in
-  `docs/GRAPH_EF_BENCH.md` scoring cosine results against a published *L2*
+  `docs/GRAPH_EF_BENCH.md` (at tag v2.17.2) scoring cosine results against a published *L2*
   ground truth produced a recall deficit that had nothing to do with the
   feature under test. Using one operator for both sides makes that class of
   error impossible.
@@ -1134,7 +1130,7 @@ Per-config keys that exist specifically to keep this benchmark honest:
 - `docs/RECALL.md` — the recall methodology this is consistent with; where
   results land.
 - `docs/BENCHMARKS.md` — the host caveats and the `arnold` isolation protocol.
-- `docs/GRAPH_EF_BENCH.md` — the iso-beam-vs-iso-recall lesson (§ 5.2) and
+- `docs/GRAPH_EF_BENCH.md` (at tag v2.17.2) — the iso-beam-vs-iso-recall lesson (§ 5.2) and
   the hidden-window lesson (§ 1).
 - `benches/results/bq_20260710/` — the offline FAISS BQ feasibility study
   that motivated the feature (a FAISS analog; **not** pg_turbovec numbers).

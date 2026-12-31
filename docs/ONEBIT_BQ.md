@@ -61,9 +61,8 @@ measured.
 ## 2. What landed (this branch)
 
 1. **Reloption `WITH (bit_width = 1)`** (`src/index/options.rs`): the
-   `bit_width` range is now `1..=4` (was `2..=4`). `bit_width = 1` with
-   `graph = true` is rejected (the sign-BQ scan kernel is flat/IVF, not
-   Vamana, yet). The GUC *default* stays `2..=4` — BQ is opt-in per the
+   `bit_width` range is now `1..=4` (was `2..=4`).
+   The GUC *default* stays `2..=4` — BQ is opt-in per the
    study ("never a default"; unusable on non-zero-centered data).
 
 2. **Rerank default auto-widens for 1-bit — but only below 256-d.**
@@ -258,8 +257,7 @@ What differed from the spec above, and the bugs found wiring it:
    matches the build-then-serve model the reloption's guidance already
    sets out.
 
-5. **VACUUM is tombstone-only**, sharing the graph kind's path
-   (`graph_tombstone_dead` was already kind-agnostic slot arithmetic).
+5. **VACUUM is tombstone-only**, sharing the IVF path (`tombstone_dead`).
    Compacting would require rewriting the whole packed codes chain and
    renumbering every slot.
 
@@ -287,8 +285,6 @@ What differed from the spec above, and the bugs found wiring it:
 
 ### Still open
 
-- **Graph + 1-bit** — rejected in `options.rs` (and the graph kind is
-  deprecated as of v2.5.0, so this will not be pursued).
 - ~~**Recall at scale.**~~ **DONE 2026-09-08.** Measured on `arnold`
   (AVX2) over 250k x 1024-d Cohere-wiki with 100 held-out queries and exact
   ground truth: 3.98x smaller than 4-bit, 2.02x smaller than 2-bit, but
@@ -414,10 +410,7 @@ below was the riskiest part.
    here because the IVF work runs through the same function:
    - It did not re-persist the tombstone bitmap. `plan_bq` plans a fresh
      meta with the tombstone fields zeroed, so every insert after a
-     VACUUM silently RESURRECTED every deleted row. This is the M2 bug
-     the graph kind fixed in v2.1.0 via
-     `write_full_with_prepared_graph_and_tombstones`; the BQ path shipped
-     without the equivalent.
+     VACUUM silently RESURRECTED every deleted row.
    - It appended unconditionally, so re-inserting an existing heap TID
      (an UPDATE of the indexed column that reuses the TID) added a SECOND
      slot for the same row — unbounded growth under repeated upserts, and

@@ -273,25 +273,6 @@ impl ReadOnlyIndex {
         self.slot_to_id.is_empty()
     }
 
-    /// Build a per-query [`GraphScorer`] over this index's public
-    /// TurboQuant parts (rotation, codebook centroids, packed
-    /// bit-plane codes, per-vector scales). The scorer amortises the
-    /// query rotation + LUT build ONCE, then scores an arbitrary
-    /// candidate slot batch in `O(batch * dim)` by touching only
-    /// those rows' codes — the Phase G-2c per-hop scoring win over
-    /// [`Self::score_slots`], which re-rotates + rebuilds the LUT and
-    /// scans the whole `O(n)` blocked buffer on every hop. See
-    /// [`GraphScorer`] for the equivalence / determinism contract.
-    pub(crate) fn graph_scorer(&self, query: &[f32]) -> GraphScorer {
-        GraphScorer::new(
-            query,
-            self.inner.dim(),
-            self.inner.bit_width(),
-            self.inner.packed_codes(),
-            self.inner.scales(),
-        )
-    }
-
     /// Top-`k` search returning `(scores, ids)`, byte-for-byte the
     /// same shape and ordering as [`IdMapIndex::search`] for the
     /// `allowlist = None` case (the only case the scan path uses).
@@ -347,13 +328,6 @@ impl ReadOnlyIndex {
             .collect()
     }
 
-    /// External id stored at slot `slot`. Used by the graph scan path
-    /// (Phase G-2a) to translate the entry point / adjacency's slot
-    /// ids to CTIDs.
-    pub fn id_at_slot(&self, slot: usize) -> u64 {
-        self.id_at_slot_checked(slot)
-    }
-
     /// Bounds-checked `slot_to_id[slot]`: a slot past the id table
     /// means a torn/corrupt read (see relfile chain over-read), so
     /// turn it into a clean PG ERROR with a REINDEX hint instead of a
@@ -369,52 +343,6 @@ impl ReadOnlyIndex {
                 self.slot_to_id.len()
             ),
         }
-    }
-
-    /// Score exactly the slots in `ids` against `query`, returning
-    /// their scores in THE SAME ORDER as `ids` (turbovec's native
-    /// higher-is-closer convention, matching
-    /// `TurboQuantIndex::search`'s `SearchResults.scores`).
-    ///
-    /// Phase G-2a's graph scan path uses this as the per-hop batch
-    /// scoring oracle `graph::graph_search` needs: reuses the
-    /// EXISTING masked-search kernel (`search_with_mask`) rather than
-    /// hand-rolling a new distance kernel — turbovec's blocked kernel
-    /// already skips 32-vector blocks with no allowed slot, so a
-    /// small `ids` batch (a graph node's out-degree, typically ~32)
-    /// costs close to `O(n/32)` block-skip checks, not a full `O(n)`
-    /// scan, even though the mask itself is `O(n)` to allocate. A
-    /// SIMD-aware, allocation-free per-hop scorer is exactly the kind
-    /// of optimisation  scopes
-    /// to G-2c, not this correctness-first sub-phase.
-    ///
-    /// `ids` must be non-empty and every id must be `< self.len()`;
-    /// duplicates are tolerated (the mask is idempotent) but the
-    /// output would then have fewer entries than `ids.len()` for the
-    /// duplicated id, which the graph search never does (each hop's
-    /// candidate batch is already deduplicated via the `visited`
-    /// bitmap in `graph::graph_search`).
-    pub fn score_slots(&self, query: &[f32], ids: &[u32]) -> Vec<f32> {
-        // Graph kind (deprecated): deliberately not on the bounded scan pool;
-        // see `ScanHandle::search`.
-        let n = self.len();
-        let mut mask = vec![false; n];
-        for &id in ids {
-            mask[id as usize] = true;
-        }
-        let res: SearchResults = self.inner.search_with_mask(query, ids.len(), Some(&mask));
-        let mut by_slot: std::collections::HashMap<u32, f32> =
-            std::collections::HashMap::with_capacity(res.indices.len());
-        for (&slot, &score) in res.indices.iter().zip(res.scores.iter()) {
-            by_slot.insert(slot as u32, score);
-        }
-        ids.iter()
-            .map(|id| {
-                *by_slot
-                    .get(id)
-                    .expect("score_slots: masked search dropped a requested slot")
-            })
-            .collect()
     }
 }
 
@@ -488,255 +416,6 @@ pub(crate) struct OocIvfIndex {
     slot_to_id: Vec<u64>,
 }
 
-/// Phase G-2c: per-query graph traversal scorer.
-///
-/// Reuses TurboQuant's LUT-based table-lookup scoring PRIMITIVE (the
-/// one
-/// graph path because a graph node's codes are stored in the SAME
-/// per-coordinate bit-plane layout as a flat/IVF row), but restructured
-/// for graph TRAVERSAL rather than a whole-corpus scan:
-///
-/// - The query rotation (`q_rot = query @ rotation^T`) and the
-///   per-coordinate query LUT (`qlut[d*C + c] = q_rot[d] *
-///   centroids[c]`, `C = 2^bit_width`) are built **once per query** in
-///   [`Self::new`], then reused across every hop of the beam search.
-///   `ReadOnlyIndex::score_slots` (the G-2a correctness-first path)
-///   rebuilt both on *every* hop via `search_with_mask`.
-/// - [`Self::score_batch`] scores a hop's candidate slot batch by
-///   touching ONLY those rows' code bytes — `O(batch * dim)` — instead
-///   of scanning the whole `O(n)` blocked-codes buffer per hop (which
-///   is what `search_with_mask` does, even with the block-skip mask,
-///   because a graph node's ~R neighbors are scattered across the
-///   corpus so most 32-vector blocks are still visited). This is the
-///   "SIMD-aware, allocation-free per-hop scorer" G-2c was scoped to
-///   deliver (see the `score_slots` doc comment).
-///
-/// ## Score identity with the SIMD kernel
-///
-/// For an identity-TQ+ index (which every pg_turbovec index is — the
-/// relfile codes are encoded under identity calibration, per the
-/// `ReadOnlyIndex` construction comments), turbovec's SIMD kernel
-/// computes, for slot `i`:
-///   `score(i) = vec_scale[i] * ( bias + Σ_d q_rot[d] * centroids[code_d] )`
-/// where `bias` folds in the per-sub-table minima the kernel
-/// subtracts and re-adds. This scorer computes the SAME quantity
-/// directly and unquantized (the SIMD kernel quantises the LUT to a
-/// u8 [0,127] range for its integer accumulators; this scorer keeps
-/// f32 throughout). The two therefore rank IDENTICALLY except on
-/// exact near-ties where the u8 LUT rounding could reorder two
-/// candidates — vanishingly rare on real data, and when it happens
-/// the f32 path is the MORE faithful proxy of the true distance, not
-/// less. The graph scan is a beam search whose result SET is what
-/// matters (reranked exactly by `xs_recheckorderby` downstream
-/// anyway); `graph_scan_simd_matches_scalar_result_set` asserts the
-/// two paths return the same top-k set on a real corpus.
-///
-/// ## Determinism
-///
-/// Purely serial and allocation-deterministic: a fixed query yields a
-/// fixed `q_rot`/`qlut` (fixed-order f32 reductions), and
-/// `score_batch` maps candidate ids to scores in input order with no
-/// threading. Same score for the same (query, slot) on every call.
-pub(crate) struct GraphScorer {
-    dim: usize,
-    bit_width: usize,
-    /// `2^bit_width` — number of codebook centroids / LUT columns.
-    n_levels: usize,
-    /// Per-coordinate query LUT: `qlut[d * n_levels + c]` is
-    /// `q_rot[d] * centroids[c]`. Built once per query.
-    qlut: Vec<f32>,
-    /// Borrowed packed bit-plane codes (`n * bit_width * dim/8`).
-    packed_codes: *const u8,
-    packed_len: usize,
-    /// Borrowed per-vector scales (`n` f32).
-    scales: *const f32,
-    scales_len: usize,
-    bytes_per_plane: usize,
-    bytes_per_row: usize,
-}
-
-impl GraphScorer {
-    fn new(
-        query: &[f32],
-        dim: usize,
-        bit_width: usize,
-        packed_codes: &[u8],
-        scales: &[f32],
-    ) -> Self {
-        let n_levels = 1usize << bit_width;
-        // wire v8 / turbovec 1.0.0: the rotation is the deterministic v5
-        // block-Hadamard operator `Rotation::new(dim)` (no dense matrix),
-        // and the codebook centroids are the deterministic Lloyd-Max
-        // codebook for `(bit_width, dim)`. Derive both here and rotate
-        // the query with `Rotation::apply` (q_rot = R(query)), matching
-        // turbovec's own encode/search rotation of every row.
-        let mut q_rot = vec![0.0f32; dim];
-        let n = dim.min(query.len());
-        q_rot[..n].copy_from_slice(&query[..n]);
-        if dim > 0 && dim % 8 == 0 {
-            turbovec::rotation::Rotation::new(dim).apply(&mut q_rot);
-        }
-        let (_boundaries, centroids) = turbovec::expected_codebook(bit_width, dim);
-        // Per-coordinate LUT: qlut[d][c] = q_rot[d] * centroids[c].
-        let mut qlut = vec![0.0f32; dim * n_levels];
-        for d in 0..dim {
-            let qd = q_rot[d];
-            let base = d * n_levels;
-            for c in 0..n_levels {
-                qlut[base + c] = qd * centroids[c];
-            }
-        }
-        let bytes_per_plane = dim / 8;
-        let bytes_per_row = bit_width * bytes_per_plane;
-        Self {
-            dim,
-            bit_width,
-            n_levels,
-            qlut,
-            packed_codes: packed_codes.as_ptr(),
-            packed_len: packed_codes.len(),
-            scales: scales.as_ptr(),
-            scales_len: scales.len(),
-            bytes_per_plane,
-            bytes_per_row,
-        }
-    }
-
-    /// Extract the `dim`-length code sequence for slot `i` from the
-    /// bit-plane packed layout and sum the query LUT, then scale by
-    /// the per-vector scale. Higher = closer (turbovec's native
-    /// convention). Exactly reproduces the kernel's identity-TQ+
-    /// score formula (see the struct doc). `i` must be `< n`.
-    #[inline]
-    fn score_one(&self, i: usize, packed: &[u8], scales: &[f32]) -> f32 {
-        let row_base = i * self.bytes_per_row;
-        let mut acc = 0.0f32;
-        // For each coordinate, gather its `bit_width`-bit code from the
-        // bit-planes and add qlut[d][code]. Matches
-        // `encode.rs::fused_quantize_scale_pack`'s packing exactly:
-        // plane `p` bit for coord `d` lives at
-        // `row_base + p*bytes_per_plane + d/8`, bit `7 - (d%8)`.
-        for d in 0..self.dim {
-            let byte_pos = d / 8;
-            let bit_pos = 7 - (d % 8);
-            let mut code = 0usize;
-            for p in 0..self.bit_width {
-                let byte = packed[row_base + p * self.bytes_per_plane + byte_pos];
-                code |= (((byte >> bit_pos) & 1) as usize) << p;
-            }
-            acc += self.qlut[d * self.n_levels + code];
-        }
-        acc * scales[i]
-    }
-
-    /// Score a batch of candidate slot ids, returning scores in the
-    /// SAME order as `ids` (matching
-    /// `graph::graph_search`'s `score_batch` contract). `O(ids * dim)`
-    /// — touches only the requested rows' codes.
-    pub(crate) fn score_batch(&self, ids: &[u32]) -> Vec<f32> {
-        // SAFETY: the borrowed slices outlive `self` (they point into
-        // the `Arc<ReadOnlyIndex>` the owning `GraphIndex` holds for
-        // the whole scan; `graph_scorer` is only called with a live
-        // `&self`). Reconstituted here so `score_one` can index them
-        // without a lifetime on the struct (kept raw to avoid
-        // threading a borrow through `graph_search`'s `FnMut`).
-        let packed = unsafe { std::slice::from_raw_parts(self.packed_codes, self.packed_len) };
-        let scales = unsafe { std::slice::from_raw_parts(self.scales, self.scales_len) };
-        ids.iter()
-            .map(|&id| self.score_one(id as usize, packed, scales))
-            .collect()
-    }
-}
-
-/// Phase G-2a: RAM-resident Vamana graph index. Wraps a
-/// [`ReadOnlyIndex`] (the graph's vector storage is IDENTICAL to a
-/// flat index's — same codes/scales/ids, same TurboQuant encode
-/// path) with the persisted adjacency chain + entry point.
-///
-/// Per query ([`Self::search`]) it runs `graph::graph_search`,
-/// navigating the adjacency via a per-query [`GraphScorer`] (Phase
-/// G-2c): the query rotation + LUT are built ONCE and reused across
-/// every hop, and each hop scores only its candidate rows'
-/// bit-plane codes (`O(batch * dim)`), instead of re-rotating,
-/// rebuilding the LUT and scanning the whole `O(n)` blocked buffer
-/// per hop the way the G-2a `ReadOnlyIndex::score_slots` path did.
-/// The result SET is unchanged (a speed change, not a recall change —
-/// see `GraphScorer`'s score-identity note and
-/// `graph_scan_simd_matches_scalar_result_set`).
-pub(crate) struct GraphIndex {
-    inner: std::sync::Arc<ReadOnlyIndex>,
-    adjacency: crate::index::graph::GraphAdjacency,
-    entry_point: u32,
-    /// Phase G-2b: per-slot tombstone bitmap (LSB-first, bit set ⇒
-    /// dead), read ONCE at cache-install time
-    /// (`scan.rs::install_graph_index`) exactly like the IVF path
-    /// reads it once per scan-open. Freshness is enforced by the
-    /// SAME mechanism as every other cached field here: VACUUM bumps
-    /// `am_version`, which busts this whole `GraphIndex` out of the
-    /// cache (`scan_lookup`'s relfilenode/n_rows freshness check), so
-    /// a stale bitmap can never outlive the vacuum that produced it.
-    /// Empty when nothing has been deleted.
-    tombstones: Vec<u8>,
-}
-
-impl GraphIndex {
-    pub(crate) fn new(
-        inner: std::sync::Arc<ReadOnlyIndex>,
-        adjacency: crate::index::graph::GraphAdjacency,
-        entry_point: u32,
-        tombstones: Vec<u8>,
-    ) -> Self {
-        Self {
-            inner,
-            adjacency,
-            entry_point,
-            tombstones,
-        }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    /// Top-`k` greedy beam search over the graph. Returns `(scores,
-    /// ids)` in the SAME shape as [`ReadOnlyIndex::search`] (scores
-    /// descending, translated to external ids) so the AM scan path's
-    /// existing `populate_batch` / `xs_recheckorderby` machinery needs
-    /// no graph-specific branch.
-    pub(crate) fn search(&self, query: &[f32], k: usize) -> (Vec<f32>, Vec<u64>) {
-        if self.len() == 0 || k == 0 {
-            return (Vec::new(), Vec::new());
-        }
-        // Phase G-2c: build the per-query LUT-based scorer ONCE, reuse
-        // it across every hop. The scorer touches only each hop's
-        // candidate rows' codes (`O(batch * dim)`), not the whole
-        // `O(n)` blocked buffer the old `score_slots` re-scanned per
-        // hop.
-        let scorer = self.inner.graph_scorer(query);
-        // v2.2.0: the beam comes from `turbovec.graph_ef` (its own
-        // knob), NOT from `k`. Pre-v2.2.0 it was `(k * 4).max(64)`,
-        // which let `turbovec.hi_dim_rerank`'s candidate-count floor
-        // (a flat/IVF exact-rerank-window knob) set the graph's beam
-        // as a side effect -- the inverted-recall-cliff bug.
-        let ef = crate::guc::graph_scan_ef(k, self.len());
-        let hits = crate::index::graph::graph_search_with_ef(
-            &self.adjacency,
-            self.entry_point,
-            k,
-            ef,
-            &self.tombstones,
-            |ids| scorer.score_batch(ids),
-        );
-        let mut scores = Vec::with_capacity(hits.len());
-        let mut ids = Vec::with_capacity(hits.len());
-        for (s, slot) in hits {
-            scores.push(s);
-            ids.push(self.inner.id_at_slot(slot as usize));
-        }
-        (scores, ids)
-    }
-}
-
 /// RAM-resident 1-bit sign-BQ index (`WITH (bit_width = 1)`).
 ///
 /// Holds the packed sign codes (`dim/8` per vector), the slot->id map, and
@@ -752,9 +431,8 @@ pub(crate) struct BqIndex {
     /// dense-positive data.
     mean: Vec<f32>,
     dim: usize,
-    stride: usize,
     /// Per-slot tombstone bitmap (LSB-first, bit set => dead), read once
-    /// at cache-install time exactly like the graph/IVF paths.
+    /// at cache-install time exactly like the IVF path.
     tombstones: Vec<u8>,
     /// The IVF cells, when the index has usable ones.
     cells: Option<Arc<Cells>>,
@@ -768,13 +446,11 @@ impl BqIndex {
         dim: usize,
         tombstones: Vec<u8>,
     ) -> Self {
-        let stride = crate::index::onebit::codes_stride(dim);
         Self {
             codes,
             slot_to_id,
             mean,
             dim,
-            stride,
             tombstones,
             cells: None,
         }
@@ -891,13 +567,6 @@ impl BqIndex {
             .iter()
             .map(|id| allowed.contains(id))
             .collect()
-    }
-
-    /// Unused-but-symmetric accessor kept for the stride assertion in
-    /// tests; the scan path reads `codes` through `search` only.
-    #[cfg(any(test, feature = "pg_test"))]
-    pub(crate) fn stride(&self) -> usize {
-        self.stride
     }
 }
 
@@ -1352,9 +1021,6 @@ pub(crate) enum ScanHandle {
     /// buffer is faulted per-probed-cell off the mmap; the resident
     /// set is bounded by `probes * cell_size`, not `O(n)`.
     Ooc(Arc<OocIvfIndex>),
-    /// RAM-resident Vamana graph index (Phase G-2a). Navigated via
-    /// greedy beam search instead of a flat/masked whole-index scan.
-    Graph(Arc<GraphIndex>),
     /// RAM-resident 1-bit sign-BQ index (`WITH (bit_width = 1)`). Scored
     /// by Hamming over packed sign bits, then exactly reranked by the AM.
     Bq(Arc<BqIndex>),
@@ -1389,8 +1055,7 @@ pub(crate) enum ScanHandle {
 /// touch PostgreSQL. The GUC is read here, before the hand-off, because
 /// pgrx refuses a GUC read from any other thread. `error!()` inside `f` is
 /// tolerable (pgrx turns it into a panic that rayon re-raises on the backend
-/// thread), but callers keep it outside where they can. Graph searches
-/// read a GUC and are deliberately NOT routed through here.
+/// thread), but callers keep it outside where they can.
 pub(crate) fn bounded<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     let t = guc::scan_threads();
     if t <= 1 {
@@ -1429,7 +1094,6 @@ impl ScanHandle {
             ScanHandle::ReadOnly(a) => a.len(),
             ScanHandle::Mutable(a) => a.read().len(),
             ScanHandle::Ooc(a) => a.len(),
-            ScanHandle::Graph(a) => a.len(),
             ScanHandle::Bq(a) => a.len(),
         }
     }
@@ -1441,12 +1105,7 @@ impl ScanHandle {
     }
 
     pub fn search(&self, queries: &[f32], k: usize) -> (Vec<f32>, Vec<u64>) {
-        match self {
-            // Reads turbovec.graph_ef, which pgrx only allows on the backend
-            // thread, and the graph kind is deprecated: leave it where it was.
-            ScanHandle::Graph(a) => a.search(queries, k),
-            _ => bounded(|| self.search_unbounded(queries, k)),
-        }
+        bounded(|| self.search_unbounded(queries, k))
     }
 
     fn search_unbounded(&self, queries: &[f32], k: usize) -> (Vec<f32>, Vec<u64>) {
@@ -1458,10 +1117,6 @@ impl ScanHandle {
             // cell-scoped path). Returning empty is the safe inert
             // fallback should a future caller hit it.
             ScanHandle::Ooc(_) => (Vec::new(), Vec::new()),
-            // The graph scan path always routes through `graph()` /
-            // `GraphIndex::search`, not this whole-index arm; same
-            // inert fallback as Ooc should a future caller hit it.
-            ScanHandle::Graph(a) => a.search(queries, k),
             ScanHandle::Bq(a) => a.search(queries, k),
         }
     }
@@ -1473,17 +1128,6 @@ impl ScanHandle {
     pub(crate) fn ooc(&self) -> Option<Arc<OocIvfIndex>> {
         match self {
             ScanHandle::Ooc(a) => Some(a.clone()),
-            _ => None,
-        }
-    }
-
-    /// The Vamana [`GraphIndex`], when this handle is the graph
-    /// variant (Phase G-2a). The graph scan path uses this instead of
-    /// `search`/`search_masked`. `None` for every other arm.
-    pub(crate) fn graph(&self) -> Option<Arc<GraphIndex>> {
-        match self {
-            ScanHandle::Graph(a) => Some(a.clone()),
-            ScanHandle::Bq(_) => None,
             _ => None,
         }
     }
@@ -1525,9 +1169,6 @@ impl ScanHandle {
             // OOC never uses the whole-index mask path; the scan
             // routes it through `OocIvfIndex::search_ooc` instead.
             ScanHandle::Ooc(_) => None,
-            // The graph scan path routes through `graph()` /
-            // `GraphIndex::search` instead of a slot mask.
-            ScanHandle::Graph(_) => None,
             ScanHandle::Bq(a) => Some(a.search_masked(queries, k, mask)),
         }
     }
@@ -1536,14 +1177,13 @@ impl ScanHandle {
     /// ids, for the arms whose slot order matches the on-disk layout
     /// ([`ScanHandle::ReadOnly`] and [`ScanHandle::Bq`]). Returns `None`
     /// for the `Mutable` arm (slot order diverged — the caller
-    /// post-filters by the allowlist instead), the `Ooc` arm (which masks
-    /// the compact sub-index inside `search_ooc`) and the `Graph` arm
-    /// (which traverses rather than masking).
+    /// post-filters by the allowlist instead) and the `Ooc` arm (which masks
+    /// the compact sub-index inside `search_ooc`).
     pub(crate) fn allow_slot_mask(&self, allowed: &HashSet<u64>) -> Option<Vec<bool>> {
         match self {
             ScanHandle::ReadOnly(a) => Some(a.allow_slot_mask(allowed)),
             ScanHandle::Bq(a) => Some(a.allow_slot_mask(allowed)),
-            ScanHandle::Mutable(_) | ScanHandle::Ooc(_) | ScanHandle::Graph(_) => None,
+            ScanHandle::Mutable(_) | ScanHandle::Ooc(_) => None,
         }
     }
 
@@ -1583,7 +1223,7 @@ impl ScanHandle {
         match self {
             ScanHandle::ReadOnly(a) => a.cells.clone(),
             ScanHandle::Bq(a) => a.cells.clone(),
-            ScanHandle::Mutable(_) | ScanHandle::Ooc(_) | ScanHandle::Graph(_) => None,
+            ScanHandle::Mutable(_) | ScanHandle::Ooc(_) => None,
         }
     }
 
@@ -1602,12 +1242,9 @@ impl ScanHandle {
     pub(crate) fn allow_all_slot_mask(&self) -> Option<Vec<bool>> {
         match self {
             ScanHandle::ReadOnly(_) => Some(vec![true; self.len()]),
-            // Bq applies its own tombstones; Mutable/Ooc/Graph slot order is not
+            // Bq applies its own tombstones; Mutable/Ooc slot order is not
             // the on-disk order the bitmap is indexed by.
-            ScanHandle::Bq(_)
-            | ScanHandle::Mutable(_)
-            | ScanHandle::Ooc(_)
-            | ScanHandle::Graph(_) => None,
+            ScanHandle::Bq(_) | ScanHandle::Mutable(_) | ScanHandle::Ooc(_) => None,
         }
     }
 }
@@ -1676,9 +1313,6 @@ enum Stored {
     /// probed cell. Installed by the IVF scan path when
     /// `turbovec.out_of_core` is on.
     Ooc(Arc<OocIvfIndex>),
-    /// RAM-resident Vamana graph index (Phase G-2a). Installed by the
-    /// graph scan path for a `kind = KIND_GRAPH` index.
-    Graph(Arc<GraphIndex>),
     /// RAM-resident 1-bit sign-BQ index. Installed by the BQ scan path.
     Bq(Arc<BqIndex>),
 }
@@ -1690,7 +1324,6 @@ impl Stored {
             Stored::Mutable(a) => ScanHandle::Mutable(a.clone()),
             Stored::ReadOnly(a) => ScanHandle::ReadOnly(a.clone()),
             Stored::Ooc(a) => ScanHandle::Ooc(a.clone()),
-            Stored::Graph(a) => ScanHandle::Graph(a.clone()),
             Stored::Bq(a) => ScanHandle::Bq(a.clone()),
         }
     }
@@ -1703,7 +1336,6 @@ impl Stored {
             Stored::Mutable(a) => Arc::strong_count(a),
             Stored::ReadOnly(a) => Arc::strong_count(a),
             Stored::Ooc(a) => Arc::strong_count(a),
-            Stored::Graph(a) => Arc::strong_count(a),
             Stored::Bq(a) => Arc::strong_count(a),
         }
     }
@@ -1795,15 +1427,12 @@ pub fn lookup(
         Stored::ReadOnly(_) => None,
         // A BQ index is scan-path-only and immutable in memory (sign codes
         // carry no magnitude to update in place), so the knn `lookup` path
-        // treats it as a miss exactly like ReadOnly/Ooc/Graph.
+        // treats it as a miss exactly like ReadOnly/Ooc.
         Stored::Bq(_) => None,
         // OOC entries are installed only under the AM key (attnum=0);
         // the knn `lookup` (positive attnum) never matches one. Treat
         // it as a miss for the knn path (it can't be mutated in place).
         Stored::Ooc(_) => None,
-        // Same reasoning as Ooc: a Graph entry is AM-key-only and has
-        // no id-addressed mutable form.
-        Stored::Graph(_) => None,
     }
 }
 
@@ -2061,34 +1690,6 @@ pub(crate) fn scan_install_bq(
     );
     enforce_cap(&mut g, None);
     ScanHandle::Bq(arc)
-}
-
-/// Index-AM scan install for a Vamana graph index (Phase G-2a): cache
-/// a freshly-built [`GraphIndex`] under `key`. Returns the installed
-/// [`ScanHandle::Graph`].
-pub(crate) fn scan_install_graph(
-    key: CacheKey,
-    index: GraphIndex,
-    bytes: usize,
-    relfilenode: u32,
-    n_rows: i64,
-) -> ScanHandle {
-    let arc = Arc::new(index);
-    let mut g = CACHE.lock();
-    g.insert(
-        key,
-        Entry {
-            index: Stored::Graph(arc.clone()),
-            bytes,
-            relfilenode,
-            n_rows,
-            seq: next_seq(),
-            dirty: false,
-            persist: None,
-        },
-    );
-    enforce_cap(&mut g, None);
-    ScanHandle::Graph(arc)
 }
 
 /// AM-path install: insert or replace the entry for `key` and
@@ -2535,7 +2136,6 @@ pub fn am_entry_variant(rel_oid: pg_sys::Oid) -> Option<&'static str> {
                 Stored::Ooc(_) => "ooc",
                 Stored::ReadOnly(_) => "readonly",
                 Stored::Mutable(_) => "mutable",
-                Stored::Graph(_) => "graph",
                 Stored::Bq(_) => "bq",
             };
             if tag == "ooc" {
@@ -2624,274 +2224,6 @@ pub unsafe fn relfilenode_from_relation(rel: pg_sys::Relation) -> u32 {
         // conversion — `as u32` doesn't work on the newtype.
         let oid: pg_sys::Oid = (*rel).rd_locator.relNumber;
         oid.to_u32()
-    }
-}
-
-#[cfg(test)]
-mod graph_scorer_tests {
-    use super::ReadOnlyIndex;
-    use crate::index::graph;
-    use rand::{Rng, SeedableRng};
-    use rand_chacha::ChaCha8Rng;
-    use turbovec::IdMapIndex;
-
-    /// Deterministic L2-normalised synthetic corpus (rows unit-norm,
-    /// matching turbovec's assumption and the graph build's space).
-    fn corpus(n: usize, dim: usize, seed: u64) -> Vec<f32> {
-        let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let mut v = vec![0.0f32; n * dim];
-        for row in v.chunks_mut(dim) {
-            for x in row.iter_mut() {
-                *x = rng.gen_range(-1.0f32..1.0);
-            }
-            let norm: f32 = row.iter().map(|x| x * x).sum::<f32>().sqrt();
-            if norm > 1e-6 {
-                for x in row.iter_mut() {
-                    *x /= norm;
-                }
-            }
-        }
-        v
-    }
-
-    /// Quantize `flat` via the SAME `IdMapIndex` path `ambuild` uses
-    /// for the graph kind, then wrap the parts in a `ReadOnlyIndex`
-    /// (the exact shape `install_graph_index` builds). Slot ids are
-    /// 0..n (a graph build's synthetic ids).
-    fn read_only_index(flat: &[f32], n: usize, dim: usize, bit_width: usize) -> ReadOnlyIndex {
-        let mut idx = IdMapIndex::new(dim, bit_width).unwrap();
-        let ids: Vec<u64> = (0..n as u64).collect();
-        idx.add_with_ids(flat, &ids).unwrap();
-        idx.prepare();
-        ReadOnlyIndex::from_prepared_parts(
-            bit_width,
-            dim,
-            n,
-            idx.packed_codes().to_vec(),
-            idx.scales().to_vec(),
-            idx.slot_to_id().to_vec(),
-            idx.tqplus_shift().to_vec(),
-            idx.tqplus_scale().to_vec(),
-        )
-    }
-
-    /// The load-bearing Phase G-2c equivalence property: the SIMD
-    /// LUT-based per-hop `GraphScorer` drives `graph_search` to
-    /// essentially the SAME top-k result SET as the G-2a scalar
-    /// `score_slots` path — this is a speed change, not a recall
-    /// change. Both feed the identical beam search; only the per-hop
-    /// scoring kernel differs. The scorer reproduces turbovec's
-    /// identity-TQ+ score formula UNQUANTIZED, whereas the
-    /// masked-search kernel quantises its LUT to u8 [0,127], so the
-    /// two rank identically EXCEPT on exact near-ties the u8 rounding
-    /// can reorder — measured ~96–98% top-10 set overlap on this
-    /// synthetic corpus, with the residual divergence being genuine
-    /// near-tie reordering (both are valid ANN results, reranked
-    /// exactly by `xs_recheckorderby` downstream anyway). We assert a
-    /// high overlap floor rather than exact equality: exact-set
-    /// equality would be asserting the fp32 and u8-quantized kernels
-    /// never disagree on a tie, which is false by construction and
-    /// not what "no recall change" means.
-    #[test]
-    fn graph_scan_simd_matches_scalar_result_set() {
-        for &bit_width in &[2usize, 4] {
-            for &dim in &[64usize, 128] {
-                let n = 400usize;
-                let flat = corpus(n, dim, 0xC0FFEE + bit_width as u64 + dim as u64);
-                let roi = read_only_index(&flat, n, dim, bit_width);
-                let (adj, entry) = graph::build_vamana(&flat, n, dim);
-
-                let mut qseed = 0x1234_5678u64;
-                let mut total = 0usize;
-                let mut overlap = 0usize;
-                for _ in 0..20 {
-                    let mut q = vec![0.0f32; dim];
-                    for v in q.iter_mut() {
-                        qseed = qseed
-                            .wrapping_mul(6364136223846793005)
-                            .wrapping_add(1442695040888963407);
-                        *v = ((qseed >> 33) as f32 / (1u64 << 31) as f32) - 1.0;
-                    }
-                    for &k in &[1usize, 10, 20] {
-                        // Scalar (G-2a) path: score_slots per hop.
-                        let scalar = graph::graph_search(&adj, entry, k, &[], |ids| {
-                            roi.score_slots(&q, ids)
-                        });
-                        // SIMD (G-2c) path: per-query LUT scorer.
-                        let scorer = roi.graph_scorer(&q);
-                        let simd =
-                            graph::graph_search(&adj, entry, k, &[], |ids| scorer.score_batch(ids));
-
-                        let scalar_set: std::collections::HashSet<u32> =
-                            scalar.iter().map(|&(_, id)| id).collect();
-                        let simd_set: std::collections::HashSet<u32> =
-                            simd.iter().map(|&(_, id)| id).collect();
-                        total += k.min(n);
-                        overlap += scalar_set.intersection(&simd_set).count();
-                        // Structural contract still exact: both return
-                        // exactly min(k, n) distinct results.
-                        assert_eq!(simd.len(), k.min(n));
-                    }
-                }
-                let frac = overlap as f64 / total as f64;
-                assert!(
-                    frac >= 0.9,
-                    "SIMD/scalar graph-scan result-set overlap {frac:.3} too low \
-                     (bit_width={bit_width} dim={dim}) — the SIMD path changed recall, \
-                     not just speed"
-                );
-            }
-        }
-    }
-
-    /// The `GraphScorer` is deterministic: the same (query, id batch)
-    /// always produces the same scores, call to call. Underpins the
-    /// scan path's stability.
-    #[test]
-    fn graph_scorer_is_deterministic() {
-        let n = 200usize;
-        let dim = 64usize;
-        let flat = corpus(n, dim, 99);
-        let roi = read_only_index(&flat, n, dim, 4);
-        let q = corpus(1, dim, 7);
-        let ids: Vec<u32> = (0..n as u32).step_by(3).collect();
-        let s1 = roi.graph_scorer(&q).score_batch(&ids);
-        let s2 = roi.graph_scorer(&q).score_batch(&ids);
-        assert_eq!(s1, s2, "GraphScorer scores are not deterministic");
-    }
-
-    /// The per-slot `GraphScorer` score reproduces turbovec's own
-    /// masked-search score (identity-TQ+ formula) up to the kernel's
-    /// u8-LUT quantization. Pins the score IDENTITY the equivalence
-    /// rests on. The kernel quantises its LUT to a per-query u8 range,
-    /// so the per-score error is bounded by the QUANTIZATION STEP
-    /// (`≈ score_range / 127`), an ABSOLUTE bound — a per-score
-    /// RELATIVE bound is meaningless where the true score is near zero
-    /// (many slots are near-orthogonal to the query). We therefore
-    /// assert the max absolute error is a small fraction of the score
-    /// RANGE, and that the nearest-slot argmax agrees (the ranking
-    /// crux the beam search actually depends on).
-    #[test]
-    fn graph_scorer_score_matches_kernel_within_quantization() {
-        let n = 300usize;
-        let dim = 128usize;
-        let flat = corpus(n, dim, 55);
-        let roi = read_only_index(&flat, n, dim, 4);
-        let q = corpus(1, dim, 8);
-        let ids: Vec<u32> = (0..n as u32).collect();
-        let scorer_scores = roi.graph_scorer(&q).score_batch(&ids);
-        let kernel_scores = roi.score_slots(&q, &ids);
-
-        let smin = scorer_scores.iter().cloned().fold(f32::INFINITY, f32::min);
-        let smax = scorer_scores
-            .iter()
-            .cloned()
-            .fold(f32::NEG_INFINITY, f32::max);
-        let range = (smax - smin).max(1e-6);
-        let mut max_abs = 0.0f32;
-        for (&a, &b) in scorer_scores.iter().zip(kernel_scores.iter()) {
-            max_abs = max_abs.max((a - b).abs());
-        }
-        // u8 LUT => ~1/127 of the range per sub-table; summed over
-        // dim/2 groups the worst case is looser, but empirically well
-        // under 10% of the range. Assert a comfortable ceiling.
-        assert!(
-            max_abs < 0.1 * range,
-            "GraphScorer diverges from kernel beyond quantization: max_abs={max_abs} range={range}"
-        );
-        // Argmax (nearest slot) must agree — the ranking crux.
-        let argmax = |v: &[f32]| -> Option<usize> {
-            v.iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                .map(|(i, _)| i)
-        };
-        assert_eq!(
-            argmax(&scorer_scores),
-            argmax(&kernel_scores),
-            "nearest-slot argmax disagrees"
-        );
-    }
-
-    /// BUG#1 repro: the scorer must match the kernel's RANKING at
-    /// every dim the extension supports, not just the small ones the
-    /// original test covered. The graph traversal navigates by these
-    /// scores, so a rank disagreement at dim>=512 destroys recall.
-    #[test]
-    fn graph_scorer_ranking_matches_kernel_at_high_dim() {
-        for &dim in &[128usize, 384, 512, 768, 1024, 1536] {
-            for &bw in &[2usize, 4] {
-                let n = 256usize;
-                let flat = corpus(n, dim, 0xBEEF + dim as u64 + bw as u64);
-                let roi = read_only_index(&flat, n, dim, bw);
-                let ids: Vec<u32> = (0..n as u32).collect();
-                let mut agree = 0usize;
-                let nq = 10usize;
-                for s in 0..nq {
-                    let q = corpus(1, dim, 500 + s as u64);
-                    let a = roi.graph_scorer(&q).score_batch(&ids);
-                    let b = roi.score_slots(&q, &ids);
-                    // Top-10 set overlap under each ranking.
-                    let top = |v: &[f32]| -> std::collections::HashSet<u32> {
-                        let mut idx: Vec<u32> = (0..n as u32).collect();
-                        idx.sort_by(|&i, &j| v[j as usize].partial_cmp(&v[i as usize]).unwrap());
-                        idx.into_iter().take(10).collect()
-                    };
-                    agree += top(&a).intersection(&top(&b)).count();
-                }
-                let frac = agree as f64 / (nq * 10) as f64;
-                assert!(
-                    frac >= 0.9,
-                    "scorer/kernel top-10 rank overlap {frac:.3} at dim={dim} bw={bw} \
-                     — the traversal scorer diverges from the kernel"
-                );
-            }
-        }
-    }
-
-    /// G-2c local RELATIVE scan timing: the SIMD LUT `GraphScorer`
-    /// per-hop path vs the G-2a scalar `score_slots` path, same
-    /// graph, same queries. This box's absolute latency is
-    /// untrustworthy (AGENTS.md), but the RELATIVE per-query ratio is
-    /// meaningful. `#[ignore]` — run with `--ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn timing_scan_simd_vs_scalar() {
-        use std::time::Instant;
-        let n = 20_000usize;
-        let dim = 256usize;
-        let bw = 4usize;
-        let flat = corpus(n, dim, 7);
-        let roi = read_only_index(&flat, n, dim, bw);
-        let (adj, entry) = graph::build_vamana(&flat, n, dim);
-        let queries: Vec<Vec<f32>> = (0..50).map(|s| corpus(1, dim, 1000 + s)).collect();
-        let k = 10usize;
-
-        // Warm + scalar path.
-        let mut sink = 0u64;
-        let t = Instant::now();
-        for q in &queries {
-            let hits = graph::graph_search(&adj, entry, k, &[], |ids| roi.score_slots(q, ids));
-            sink = sink.wrapping_add(hits.len() as u64);
-        }
-        let scalar = t.elapsed();
-
-        // SIMD LUT path.
-        let t = Instant::now();
-        for q in &queries {
-            let scorer = roi.graph_scorer(q);
-            let hits = graph::graph_search(&adj, entry, k, &[], |ids| scorer.score_batch(ids));
-            sink = sink.wrapping_add(hits.len() as u64);
-        }
-        let simd = t.elapsed();
-
-        eprintln!(
-            "[G-2c scan] n={n} dim={dim} bw={bw} q={} k={k}  scalar(score_slots)={:?}  simd(GraphScorer)={:?}  speedup={:.2}x  (sink={sink})",
-            queries.len(),
-            scalar,
-            simd,
-            scalar.as_secs_f64() / simd.as_secs_f64()
-        );
     }
 }
 

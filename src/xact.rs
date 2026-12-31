@@ -125,8 +125,7 @@ fn validate_flush_snapshot(
     // IVF `aminsert`) reloads the whole index into a FLAT `IdMapIndex`
     // in memory (an IVF insert degrades the index to flat — see
     // `index_is_degraded`), so the in-memory `slot_to_id` is bijective
-    // for every kind that reaches here (graph uses a separate
-    // `insert_graph_row` path that never marks this cache dirty). A
+    // for every kind that reaches here. A
     // duplicate or id-0 in this in-memory table is therefore always a
     // real invariant violation, safe to check unconditionally.
     if let Some(dup) = crate::index::scan::first_duplicate_id(idx.slot_to_id()) {

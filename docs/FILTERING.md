@@ -177,8 +177,8 @@ refilling, at a much higher latency.)
   vector column, is refused at `CREATE INDEX`.
 - The index serves the filter only together with `ORDER BY` on the vector
   column.  A plain `WHERE col = v` should use the btree.
-- Flat, IVF and 1-bit indexes only.  The ColBERT and (deprecated) graph kinds
-  refuse a filter column.
+- Flat, IVF and 1-bit indexes only.  A ColBERT index refuses a
+  filter column.
 - Equality only.  Ranges, `IN (...)` and several predicates still post-filter
   or need `turbovec.allowlist` (§ 3.5).
 - A filter matching more than `turbovec.filter_max_matches` rows (default

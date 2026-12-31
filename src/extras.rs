@@ -358,7 +358,8 @@ unsafe fn require_index_owner(index: pg_sys::Oid) {
 /// Columns:
 /// - `wire_version` — `MetaPageData::version` (8 for current builds;
 ///   `< 8` is a legacy index needing REINDEX — see `docs/UPGRADING.md`).
-/// - `kind` — `single` / `colbert` / `graph` / `bq`.
+/// - `kind` — `single` / `colbert` / `bq`, or `graph` for an index built with
+///   the graph option before 2.18.0 (scanned like `single`).
 /// - `n_vectors` — the row count the meta page claims.
 /// - `slot_count` — the number of ids actually present in the ids
 ///   chain. MUST equal `n_vectors`; a mismatch means the meta
@@ -370,24 +371,14 @@ unsafe fn require_index_owner(index: pg_sys::Oid) {
 ///   `scan::first_duplicate_id`). Only meaningful for the flat
 ///   (`lists = 0`) kind; an IVF index legitimately repeats ids
 ///   across cells, so this is left NULL there.
-/// - `is_corrupt` — `true` when a flat index has a duplicate id OR
-///   the counts disagree OR (graph kind) the persisted CSR adjacency
-///   violates a structural invariant. This is the one column
+/// - `is_corrupt` — `true` when a flat index has a duplicate id, the counts
+///   disagree, or a chain a scan needs is damaged. This is the one column
 ///   monitoring should alert on.
 /// - `tombstone_density` — fraction of slots tombstoned by VACUUM
 ///   (0.0 for a freshly built index).
 /// - `reason` — NULL when healthy; otherwise a human-readable
 ///   description of the first problem found (duplicate id, count
-///   drift, or the specific graph-adjacency invariant violated).
-///
-/// BUG#5: for a `kind = graph` index the CSR adjacency chain is
-/// decoded and structurally validated (offsets monotonic + in-bounds,
-/// every neighbor id `< n_vectors`, a valid entry point, no
-/// self-loops, strictly-ascending neighbor lists, and not trivially
-/// disconnected — see `graph::GraphAdjacency::validate`). Before this
-/// a corrupt graph adjacency (torn write, or the C1 concurrent-insert
-/// bug) produced NO health signal here at all. Flat/IVF behaviour is
-/// unchanged.
+///   drift, or a damaged chain).
 ///
 /// Ownership-checked (like PG's own maintenance functions):
 /// non-owners get a permission-denied ERROR. Takes only
@@ -452,7 +443,7 @@ fn turbovec_check(
         // the ids read so they're one consistent observation. Same-
         // xact ShareLock nesting does not self-conflict.
         use crate::index::relfile;
-        let (meta_consistent, (ids, scales, mean, directory, adjacency, tombstones)) =
+        let (meta_consistent, (ids, scales, mean, directory, tombstones)) =
             relfile::read_consistent(rel, |m| {
                 let scales = if m.is_bq() {
                     Ok(())
@@ -464,7 +455,6 @@ fn turbovec_check(
                     scales,
                     relfile::read_bq_mean(rel, m),
                     relfile::read_cell_directory(rel, m),
-                    relfile::try_read_graph_adjacency(rel, m),
                     relfile::read_tombstones(rel, m),
                 )
             })
@@ -546,42 +536,13 @@ fn turbovec_check(
             ));
         }
 
-        // BUG#5: graph-kind adjacency validation. Decode the CSR
-        // chain non-fatally (`try_read_graph_adjacency`) so a
-        // malformed chain is REPORTED here rather than ERRORing out
-        // of the operator's health query, then run the structural
-        // invariants. No-op for flat/IVF/ColBERT (`has_graph()` is
-        // false), so those kinds keep byte-identical behaviour.
-        if meta.is_graph() {
-            let graph_reason = match adjacency {
-                Err(e) => Some(format!("graph adjacency chain failed to decode: {e}")),
-                Ok(None) if meta.n_vectors > 0 => {
-                    Some("graph index has no persisted adjacency chain".to_string())
-                }
-                Ok(None) => None,
-                Ok(Some(adj)) => {
-                    if adj.n() != meta.n_vectors as usize {
-                        Some(format!(
-                            "graph adjacency node count {} disagrees with meta n_vectors {}",
-                            adj.n(),
-                            meta.n_vectors
-                        ))
-                    } else {
-                        adj.validate(meta.graph_entry_point).err()
-                    }
-                }
-            };
-            if reason.is_none() {
-                reason = graph_reason;
-            }
-        }
         // A 1-bit sign-BQ index's mean + IVF cell directory: validated
         // above, inside the same ShareLock as the meta/ids/scales reads.
         if meta.is_bq() && reason.is_none() {
             reason = bq_problem;
         }
         // Scan-fatality check for EVERY kind (the field-report index was
-        // IVF/"single", not graph): a scales value that `from_parts`
+        // IVF/"single"): a scales value that `from_parts`
         // rejects makes 100% of index scans fail, so it must show up as
         // corrupt here even though meta+ids are mutually consistent.
         if reason.is_none() {
@@ -589,10 +550,11 @@ fn turbovec_check(
         }
         let is_corrupt = reason.is_some();
 
-        let dead = tombstones
+        let dead = ids
             .iter()
-            .map(|b| b.count_ones() as u64)
-            .sum::<u64>();
+            .enumerate()
+            .filter(|&(slot, id)| relfile::is_dead_slot(slot, *id, &tombstones))
+            .count();
         let tombstone_density = if meta.n_vectors == 0 {
             0.0
         } else {
@@ -643,7 +605,7 @@ fn _turbovec_test_hold_rewrite_lock(index: pg_sys::Oid) -> bool {
     true
 }
 
-/// DIAGNOSTIC (temporary, corruption investigation): return every
+/// Deprecated in 2.18.0, to be removed; use `turbovec_check()`.  Returns every
 /// slot whose external id is 0 in the flat ids chain, with its
 /// neighbours, plus the total id-0 count. Read-only, AccessShareLock.
 #[pg_extern]

@@ -221,7 +221,6 @@ impl Drop for CorpusSpill {
 }
 
 use crate::guc;
-use crate::index::graph;
 use crate::index::ivf;
 use crate::index::{options, relfile};
 use crate::kernels;
@@ -232,8 +231,7 @@ use crate::vec::Vector;
 /// Only READS the `sig_atomic_t` pending-interrupt globals (what that type is
 /// for, volatile reads so no other thread's write is optimized away), so it
 /// is safe on any thread, including the rayon workers coarse training runs
-/// on; it never raises.  The graph build installs the same predicate
-/// (`graph_build_and_write`).
+/// on; it never raises.
 fn cancel_requested() -> bool {
     unsafe {
         std::ptr::read_volatile(std::ptr::addr_of!(pg_sys::InterruptPending)) != 0
@@ -308,12 +306,11 @@ pub(crate) unsafe fn is_colbert_index(index_relation: pg_sys::Relation) -> bool 
 /// let `ORDER BY` on it match this index, which ranks by column 1 only); it
 /// must be a plain heap column (an expression has no btree to look it up
 /// in); there may be only one; and only the single-vector flat, IVF and BQ
-/// kinds scan with it (ColBERT has no ORDER BY scan, the graph's beam search
-/// takes no slot mask).
+/// kinds scan with it (ColBERT has no ORDER BY scan).
 ///
 /// # Safety
 /// `index_relation` is the index being built, with `rd_index` populated.
-unsafe fn validate_index_columns(index_relation: pg_sys::Relation, colbert: bool, graph: bool) {
+unsafe fn validate_index_columns(index_relation: pg_sys::Relation, colbert: bool) {
     let form = (*index_relation).rd_index;
     if form.is_null() {
         return;
@@ -341,10 +338,9 @@ unsafe fn validate_index_columns(index_relation: pg_sys::Relation, colbert: bool
              not a second vector column"
         );
     }
-    if colbert || graph {
+    if colbert {
         error!(
-            "turbovec index \"{name}\": a filter column is supported on flat, IVF and 1-bit indexes, not on a {} index",
-            if colbert { "ColBERT" } else { "graph" }
+            "turbovec index \"{name}\": a filter column is supported on flat, IVF and 1-bit indexes, not on a ColBERT index"
         );
     }
     let keys = (*form).indkey.values.as_slice((*form).indnatts as usize);
@@ -506,16 +502,7 @@ struct BuildState {
     /// L2-normalised vector exactly as turbovec's encode does.
     ivf_rotation: Option<Vec<f32>>,
 
-    // ---- Phase G-2a graph build state (only used when `graph`) ----
-    /// `WITH (graph = true)`: build a Vamana graph index (`KIND_GRAPH`)
-    /// instead of the flat/IVF layout. Mutually exclusive with
-    /// `lists > 0` (validated in `amoptions`) and with `colbert`
-    /// (validated in `ambuild`). Because of that exclusivity, the
-    /// graph build reuses `ivf_spill` (opened below whenever
-    /// `lists > 0 || graph`) rather than a second spill field —
-    /// there is never a build that needs both at once.
-    graph: bool,
-    /// 1-bit sign-BQ build (`bit_width = 1`). Like `graph`, reuses
+    /// 1-bit sign-BQ build (`bit_width = 1`). Reuses
     /// `ivf_spill` for the streamed heap scan, but constructs NO
     /// `IdMapIndex` at all: turbovec hard-rejects `bit_width < 2`, so the
     /// codes are produced by `onebit::pack_signs` after the scan instead.
@@ -681,16 +668,13 @@ pub(crate) unsafe extern "C-unwind" fn ambuild(
         error!("turbovec: failed to allocate IndexBuildResult");
     }
 
-    let (cfg_bit_width, cfg_dim, cfg_lists, cfg_assign_dups, cfg_graph) =
-        options::read(index_relation);
+    let (cfg_bit_width, cfg_dim, cfg_lists, cfg_assign_dups) = options::read(index_relation);
     // bit_width = 1 (sign binary quantization / BQ) takes a distinct
     // code path: turbovec's IdMapIndex hard-rejects bit_width < 2, so BQ
     // is its own scheme (sign bits + Hamming), not TurboQuant-at-1-bit.
     // Dispatched below, after the corpus has been spilled, by
     // `bq_build_and_write` (flat) or `bq_ivf_build_and_write`
-    // (`WITH (lists = N)`). `graph = true` with bit_width = 1 is rejected
-    // by the reloption validator (the Vamana scorer is not wired for
-    // Hamming).
+    // (`WITH (lists = N)`).
     let indexrelid = (*index_relation).rd_id;
     let normalise = guc::NORMALIZE_ON_INSERT.get();
 
@@ -714,12 +698,7 @@ pub(crate) unsafe extern "C-unwind" fn ambuild(
     // token search work), so when the user didn't pin `lists` we
     // default it to a sane nlist. `assign_dups` is honoured as-is.
     let colbert = is_colbert_index(index_relation);
-    validate_index_columns(index_relation, colbert, cfg_graph);
-    if cfg_graph && colbert {
-        error!(
-            "turbovec ambuild: graph = true is not supported for a ColBERT/multivector index (vec_colbert_ops); a graph index is single-vector only"
-        );
-    }
+    validate_index_columns(index_relation, colbert);
     let lists = if colbert && lists == 0 {
         // Default nlist for a colbert build that didn't specify
         // `WITH (lists = N)`. A token index has many more slots than
@@ -779,7 +758,6 @@ pub(crate) unsafe extern "C-unwind" fn ambuild(
         lists,
         colbert,
         assign_dups,
-        graph: cfg_graph,
         bq: cfg_bit_width == 1,
     };
     // Parity gap #2: a bounded rayon pool sized from
@@ -809,18 +787,11 @@ pub(crate) unsafe extern "C-unwind" fn ambuild(
         state.chunk_rows = BuildState::compute_chunk_rows(d);
         // IVF: build the rotation matrix up front so sampled vectors
         // can be rotated into the clustering space during the scan.
-        // Phase G-2a: a graph build also opens the disk spill (it
-        // needs the same streamed-heap-scan pattern to avoid a
-        // resident f32 copy during the scan), but does NOT need the
-        // rotation matrix -- the graph is built in the raw
-        // L2-normalised vector space, not the IVF clustering space
-        // (see the module doc on `graph.rs`).
-        //
         // An IVF + 1-bit BQ build needs the spill but NOT the rotation
         // either: its coarse cells live in the raw L2-normalised space
         // (see `bq_ivf_build_and_write`), because a BQ index has no
         // rotated fine-quantizer space to match.
-        if state.lists > 0 || state.graph || state.bq {
+        if state.lists > 0 || state.bq {
             // Phase B-4: open the disk spill now that the record
             // stride (8 + d*4) is known. The heap scan streams every
             // accepted vector into it instead of `ivf_flat`.
@@ -885,7 +856,7 @@ pub(crate) unsafe extern "C-unwind" fn ambuild(
     // small indexes, where flat is unambiguously right and the message would
     // be noise.
     const ANN_HINT_MIN_ROWS: u64 = 100_000;
-    if state.lists == 0 && !state.graph && !state.colbert && state.heap_seen >= ANN_HINT_MIN_ROWS {
+    if state.lists == 0 && !state.colbert && state.heap_seen >= ANN_HINT_MIN_ROWS {
         pgrx::ereport!(
             pgrx::PgLogLevel::NOTICE,
             pgrx::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
@@ -953,8 +924,8 @@ pub(crate) unsafe extern "C-unwind" fn ambuild(
         return result;
     };
 
-    // 1-bit sign-BQ build path. Must come BEFORE the IVF/graph
-    // branches: it is a distinct encode scheme (sign bits + Hamming),
+    // 1-bit sign-BQ build path. Must come BEFORE the IVF
+    // branch: it is a distinct encode scheme (sign bits + Hamming),
     // not a variant of the TurboQuant quantize+pack those paths run.
     // `lists > 0` composes the two: cell-contiguous sign codes plus the
     // coarse-centroid + cell-directory chains.
@@ -977,26 +948,6 @@ pub(crate) unsafe extern "C-unwind" fn ambuild(
     // change round-trips (cell-restricted search is IVF-2).
     if state.lists > 0 {
         let n_built = ivf_build_and_write(
-            index_relation,
-            &mut state,
-            dim,
-            cfg_bit_width as u8,
-            build_pool.as_ref(),
-        );
-        let _ = indexrelid;
-        (*result).heap_tuples = state.heap_seen as f64;
-        (*result).index_tuples = n_built as f64;
-        return result;
-    }
-
-    // Phase G-2a graph build path (`WITH (graph = true)`): stream the
-    // spilled corpus back into one resident row-major f32 buffer
-    // (Phase G-2's RAM-resident design), quantize it exactly like a
-    // flat build, run `graph::build_vamana` over the same resident
-    // buffer, and persist codes/scales/ids + the adjacency chain via
-    // the v6 relfile path.
-    if state.graph {
-        let n_built = graph_build_and_write(
             index_relation,
             &mut state,
             dim,
@@ -1565,31 +1516,6 @@ unsafe fn ivf_build_and_write(
     built
 }
 
-/// Phase G-2a graph build finisher (`WITH (graph = true)`). Streams
-/// the spilled corpus back into ONE resident row-major f32 buffer
-/// (Phase G-2's RAM-resident design — the graph kind explicitly
-/// trades pure out-of-core for HNSW-matching latency), quantizes it via the EXISTING
-/// `IdMapIndex::add_with_ids` path (a graph node's vector storage is
-/// IDENTICAL to a flat index's row — no new encode path), builds the
-/// Vamana adjacency over the SAME resident buffer
-/// (`graph::build_vamana`), and persists codes/scales/ids + the
-/// adjacency chain via [`relfile::write_full_with_prepared_graph`].
-///
-/// Unlike the IVF build, this does NOT stream the quantize step in
-/// small chunks: `build_vamana` itself needs the whole corpus
-/// resident (per-node greedy search touches arbitrary rows), so
-/// there is no memory-bound win to chasing a chunked quantize once
-/// that buffer already has to exist. `ambuild`'s existing streamed
-/// HEAP SCAN (into the spill) is what Phase W-style memory bounding
-/// still buys us: the spill, not a second RAM copy, is what's built
-/// up during the scan.
-///
-/// Returns the number of vectors written. Consumes `state.ivf_spill`.
-///
-/// # Safety
-///
-/// `index_relation` is a valid, exclusively-held index relation
-/// (ambuild holds it for the whole build).
 /// 1-bit sign-BQ build (`WITH (bit_width = 1)`).
 ///
 /// Bypasses `IdMapIndex` entirely: turbovec hard-rejects `bit_width < 2`
@@ -1912,166 +1838,6 @@ unsafe fn bq_ivf_build_and_write(
     n_slots
 }
 
-unsafe fn graph_build_and_write(
-    index_relation: pg_sys::Relation,
-    state: &mut BuildState,
-    dim: usize,
-    bit_width: u8,
-    build_pool: Option<&rayon::ThreadPool>,
-) -> usize {
-    let spill = state
-        .ivf_spill
-        .take()
-        .expect("graph_build_and_write: spill not opened");
-    let n_vectors = spill.rows;
-
-    // Empty corpus: write an empty (flat-shaped, kind = KIND_SINGLE)
-    // meta page. There is no graph to navigate over zero rows, and a
-    // reader never dereferences `has_graph()` for an empty index
-    // regardless of `kind` -- but writing plain `write_full` keeps
-    // this path identical to every other kind's empty-build case
-    // (simplest correct behaviour, not a special graph-empty format).
-    if n_vectors == 0 {
-        relfile::write_full(index_relation, bit_width, dim as u32, 0, &[], &[], &[], 1);
-        return 0;
-    }
-
-    // Read the WHOLE spill back into one resident row-major f32
-    // buffer (Phase G-2's RAM-resident design) and the parallel real
-    // external ids. Bounded by `n_vectors * dim * 4` bytes -- exactly
-    // the corpus size the Vamana build needs resident regardless.
-    //
-    // FINDING#2 (v2.0.x): poll for interrupts at every graph-build
-    // STAGE BOUNDARY, mirroring the flat/IVF path above
-    // (`ivf_build_and_write`'s four `check_for_interrupts!()` calls).
-    // Before this the graph build had ZERO polls, so a query-cancel or
-    // `pg_terminate_backend` during a large `CREATE INDEX ... WITH
-    // (graph = true)` could not take effect until the whole build
-    // finished, and `pg_ctl stop -m fast` hung behind it (the rayon
-    // workers of the partitioned build sit in a futex wait, which is
-    // not itself interruptible).
-    //
-    // The polls are deliberately on the DRIVER thread, between stages,
-    // and never inside a rayon worker: `check_for_interrupts!()`
-    // longjmps, and a longjmp out of a rayon worker thread would
-    // unwind past the pool's join point with the driver still parked
-    // (and out of a non-PG thread, where the PG error stack does not
-    // even belong). No buffer lock is held at any of these points.
-    // Finer-grained polling inside `build_vamana`'s per-node loop needs
-    // an interrupt callback threaded into the Postgres-free `graph`
-    // module (same tracked follow-up the IVF Lloyd loop has); stage
-    // granularity is the lock-free first increment and is what makes
-    // the build cancellable.
-    pg_sys::check_for_interrupts!(); // stage boundary; no lock held
-    let mut flat = vec![0.0f32; n_vectors * dim];
-    let mut ids = vec![0u64; n_vectors];
-    spill.read_block(0, n_vectors, &mut ids, &mut flat);
-    drop(spill);
-
-    // Quantize via the EXISTING IdMapIndex path, fed with SYNTHETIC
-    // contiguous slot ids (0..n_vectors) so `add_with_ids` accepts
-    // the batch (a graph build never has duplicate slot ids the way
-    // IVF soft-assignment does), then persist the REAL external ids
-    // separately -- same split `ivf_build_and_write` uses for
-    // soft-assign duplicates, kept here for symmetry even though a
-    // graph build's slot ids and external ids happen to already be
-    // in the same order (no permutation).
-    pg_sys::check_for_interrupts!(); // stage boundary; no lock held
-    let mut idx = IdMapIndex::new(dim, bit_width as usize)
-        .expect("turbovec ambuild (graph): invalid (dim, bit_width)");
-    let synthetic_ids: Vec<u64> = (0..n_vectors as u64).collect();
-    super::build_pool::install(build_pool, || {
-        idx.add_with_ids(&flat, &synthetic_ids)
-            .expect("turbovec ambuild (graph): add_with_ids failed");
-    });
-
-    // Build the Vamana adjacency over the SAME resident buffer, in
-    // the raw L2-normalised vector space (see the module doc on
-    // `graph.rs` for why no rotation is needed here, unlike IVF).
-    // Phase G-2d(a): pick the single-pass or the partitioned/merge
-    // parallel build from `turbovec.graph_build_partitions` (auto
-    // derives P from the corpus size + build-pool budget). Both emit
-    // the identical on-disk CSR shape (no wire change); the
-    // partitioned build is what lets the graph kind scale to millions
-    // of rows (the single-pass build is inherently serial).
-    pg_sys::check_for_interrupts!(); // stage boundary; no lock held
-    let partitions =
-        crate::guc::graph_build_partitions(n_vectors, super::build_pool::resolve_pool_size());
-    // FINDING#2: install the driver-thread interrupt hook so the
-    // Postgres-free `graph` module can poll INSIDE the build too (every
-    // 256 nodes of the serial pass, and at each stage boundary of the
-    // partitioned pass). The guard uninstalls it when this scope ends.
-    // `graph::check_interrupts` is a no-op on any thread without the
-    // hook in its TLS, i.e. on every rayon worker, so the longjmp can
-    // only ever happen on this (the backend's own) thread.
-    let _interrupt_guard = graph::install_interrupt_hook(|| {
-        pg_sys::check_for_interrupts!();
-    });
-    // Companion to the TLS hook above, for the PARALLEL build. The hook
-    // is invisible to rayon workers by design (a worker must never
-    // longjmp out of the pool) -- but that also meant the driver, parked
-    // in rayon's `join` for the whole parallel phase, could not reach a
-    // poll either: a `pg_cancel_backend()` on a 10M-node partitioned
-    // build was measured ignored for >13 minutes with 32 threads at 100%
-    // CPU while `pg_stat_activity` showed `wait_event = NULL` (it looked
-    // idle). This installs a cheap, thread-safe predicate the WORKERS can
-    // consult so they stop producing work at their next safe point; the
-    // driver then raises the real error at its own poll once the phase
-    // collapses. `graph` stays Postgres-free -- only this closure touches
-    // pg_sys, and it only READS PG's sig_atomic_t pending-interrupt
-    // globals (exactly what that type is for), never calling a PG API.
-    let _abort_guard = graph::install_abort_predicate(cancel_requested);
-    let (adjacency, entry_point) = super::build_pool::install(build_pool, || {
-        if partitions <= 1 {
-            graph::build_vamana(&flat, n_vectors, dim)
-        } else {
-            graph::build_vamana_partitioned(&flat, n_vectors, dim, partitions)
-        }
-    });
-    // The parallel phase may have bailed early on a pending cancel (the
-    // workers cannot raise). Now that we are back on the backend thread,
-    // honour it here -- this longjmps out of the build with PG's own
-    // cancel/terminate error rather than persisting a half-built graph.
-    pg_sys::check_for_interrupts!();
-    drop(flat);
-
-    pg_sys::check_for_interrupts!(); // stage boundary; no lock held
-    super::build_pool::install(build_pool, || idx.prepare());
-
-    let prepared = relfile::PreparedParts {
-        // wire v8: persist only the per-index TQ+ pair.
-        tqplus_shift: idx.tqplus_shift(),
-        tqplus_scale: idx.tqplus_scale(),
-    };
-    let offsets_bytes = adjacency.encode_offsets();
-    let neighbors_bytes = adjacency.encode_neighbors();
-    let graph_parts = relfile::GraphParts {
-        offsets_bytes: &offsets_bytes,
-        neighbors_bytes: &neighbors_bytes,
-        entry_point,
-    };
-    // Last stage boundary before the (lock-taking) persist: after this
-    // point `write_full_with_prepared_graph` holds the relfile rewrite
-    // lock and polls its own interrupts per GenericXLog batch inside
-    // `write_chain_at`, so a cancel here is the last one that costs
-    // nothing.
-    pg_sys::check_for_interrupts!(); // stage boundary; no lock held
-    relfile::write_full_with_prepared_graph(
-        index_relation,
-        bit_width,
-        dim as u32,
-        n_vectors as u64,
-        idx.packed_codes(),
-        idx.scales(),
-        &ids,
-        1,
-        prepared,
-        graph_parts,
-    );
-
-    n_vectors
-}
-
 /// Phase F-2: ColBERT token-index unnest, called from
 /// `build_callback` when `state.colbert`. Decodes the heap tuple's
 /// `turbovec.vector[]` (the doc's per-token vectors), pins the dim
@@ -2295,17 +2061,16 @@ unsafe fn build_callback_inner(
                 );
             }
             state.chunk_rows = BuildState::compute_chunk_rows(row_dim);
-            // IVF / graph / 1-bit BQ: open the disk spill now that the
+            // IVF / 1-bit BQ: open the disk spill now that the
             // record stride (8 + dim*4) is known. Mirrors the eager
             // (dim-pinned-by-reloptions) site in `ambuild`.
-            if (state.lists > 0 || state.graph || state.bq) && state.ivf_spill.is_none() {
+            if (state.lists > 0 || state.bq) && state.ivf_spill.is_none() {
                 state.ivf_spill = Some(CorpusSpill::new_in(state.build_cxt, row_dim));
             }
             // The IVF rotation matrix puts reservoir samples in the
             // clustering space -- needed only for a TurboQuant IVF build.
-            // A graph build works in the raw L2-normalised space (see the
-            // module doc on `graph.rs`), and so does an IVF + 1-bit BQ
-            // build (see `bq_ivf_build_and_write`).
+            // An IVF + 1-bit BQ build works in the raw L2-normalised space
+            // (see `bq_ivf_build_and_write`).
             if state.lists > 0 && !state.bq && state.ivf_rotation.is_none() {
                 state.ivf_rotation = Some(crate::index::ivf::materialize_rotation_matrix(row_dim));
             }
@@ -2341,19 +2106,15 @@ unsafe fn build_callback_inner(
         return;
     }
 
-    // Phase G-2a graph build path (`WITH (graph = true)`): same
-    // streamed disk spill as IVF, no coarse sample / rotation. The
-    // Vamana build + quantize-and-persist happens at end-of-scan in
-    // `ambuild` -> `graph_build_and_write`.
-    // A 1-bit sign-BQ build takes the SAME early return: it must see the
+    // A 1-bit sign-BQ build spills and returns early too: it must see the
     // whole corpus before it can compute the mean it centres by, and it
     // never feeds `pending_ids`/`flush()` (which require an IdMapIndex a
     // BQ build deliberately does not construct).
-    if state.graph || state.bq {
+    if state.bq {
         let spill = state
             .ivf_spill
             .as_mut()
-            .expect("turbovec ambuild (graph/1-bit): spill not opened before first row");
+            .expect("turbovec ambuild (1-bit): spill not opened before first row");
         if state.normalise {
             let mut buf = vec![0.0_f32; row_dim];
             kernels::normalise_into(&mut buf, value.as_slice());
@@ -2394,7 +2155,7 @@ unsafe fn build_callback_inner(
 /// pgvector's `HnswBuildEmpty` pattern.
 #[pgrx::pg_guard]
 pub(crate) unsafe extern "C-unwind" fn ambuildempty(index_relation: pg_sys::Relation) {
-    let (bw, dim, _lists, _assign_dups, _graph) = options::read(index_relation);
+    let (bw, dim, _lists, _assign_dups) = options::read(index_relation);
 
     // Plan an empty layout. dim may be 0 if the user didn't
     // pin it via reloptions — the meta page records 0/0/0,
@@ -2662,17 +2423,5 @@ mod tests {
         use_turbovec();
         Spi::run("CREATE TABLE fc_cb (id bigint, tokens vector[])").unwrap();
         Spi::run("CREATE INDEX ON fc_cb USING turbovec (tokens vec_colbert_ops, id)").unwrap();
-    }
-
-    #[pg_test]
-    #[should_panic(expected = "not on a graph index")]
-    fn filter_column_refused_on_graph() {
-        use_turbovec();
-        filter_make_corpus("fc_gr");
-        Spi::run(
-            "CREATE INDEX ON fc_gr USING turbovec (emb vec_cosine_ops, tenant) \
-             WITH (graph = true)",
-        )
-        .unwrap();
     }
 }

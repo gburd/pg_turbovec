@@ -167,14 +167,13 @@ Operators on `vector`:
 
 ## 8. Configuration GUCs
 
-[`PRODUCTION.md`](PRODUCTION.md#configuration-gucs) lists all 24 `turbovec.*`
+[`PRODUCTION.md`](PRODUCTION.md#configuration-gucs) lists all 21 `turbovec.*`
 GUCs with their defaults and ranges.  All of them are settable per session.  The
 shared library registers them, so preload `pg_turbovec`
 (`shared_preload_libraries`), or a `SET` before the first query is ignored.
 
 The ones that concern `knn()` and the types are `turbovec.bit_width_default`,
 `turbovec.cache_size_mb` and `turbovec.normalize_on_insert`.
-`turbovec.warn_on_rebuild` is deprecated and has no effect.
 
 ## 9. Coexisting with pgvector
 

@@ -110,7 +110,6 @@ restricted-superuser role model). It is vendor-neutral: it describes the
 
 - `turbovec.index_is_degraded(regclass)` reports whether an IVF index has
   fallen back to a flat O(n) scan.
-- `turbovec.warn_on_rebuild` is deprecated and has no effect.
 
 ## Supported PostgreSQL versions
 

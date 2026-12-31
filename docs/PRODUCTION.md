@@ -453,8 +453,6 @@ registers.  All of them can be set per session, per role, per database, or in
 | `turbovec.coarse_graph` | enum | auto | off, auto, on | IVF: find the nearest cells through a graph instead of a linear scan |
 | `turbovec.filter_exact_max` | int | 1024 | 0 to 10000000 | Filter column: up to this many matches are all ranked exactly |
 | `turbovec.filter_max_matches` | int | 1000000 | 1 to 2147483647 | Filter column: past this many matches the filter runs after the search |
-| `turbovec.graph_build_partitions` | int | -1 | -1 to 4096 | Graph kind (deprecated): build shards; -1 = auto, 0 or 1 = one pass |
-| `turbovec.graph_ef` | int | 0 | 0 to 1000000 | Graph kind (deprecated): beam width; 0 = 512 |
 | `turbovec.hi_dim_rerank` | enum | auto | off, auto, on | Widen the exact rerank; auto = at 256 dimensions and up, and for 1-bit |
 | `turbovec.iterative_scan` | enum | off | off, relaxed_order | Search again with more candidates when a filter discards too many |
 | `turbovec.ivf_emeans_epochs` | int | 4 | 1 to 64 | IVF build: training passes of the e-means trainer |
@@ -469,7 +467,6 @@ registers.  All of them can be set per session, per role, per database, or in
 | `turbovec.rerank_multiplier` | float | 16.0 | 1.0 to 1024.0 | Size of the `hi_dim_rerank` window, as a multiple of the candidates per scan |
 | `turbovec.scan_parallelism` | int | 0 | 0 to 128 | Threads per scan; 0 = 1 |
 | `turbovec.search_k` | int | 32 | 1 to 100000 | Candidates per scan |
-| `turbovec.warn_on_rebuild` | bool | on | | Deprecated, has no effect |
 
 Tuning notes for the ones that matter most:
 
@@ -665,102 +662,6 @@ SET turbovec.oversample = 1.0;  -- 1.0 .. 100.0
 -- No wire-format change, no REINDEX; identical result set to setting
 -- search_k/oversample by hand to the same candidate count.
 SET turbovec.hi_dim_rerank = auto;  -- off | auto | on
-```
-
-### `turbovec.graph_ef`
-
-```sql
--- v2.2.0. SCAN-time knob for the graph index kind (WITH (graph =
--- true)) ONLY -- the graph's recall/latency dial, the direct analogue
--- of hnsw.ef_search (and of turbovec.probes for IVF).
---
--- A graph query is a greedy beam search: it keeps the `ef` best
--- candidates seen so far and stops once the best unexpanded candidate
--- can no longer improve that set. So `ef` is literally "how much of
--- the graph is one query allowed to explore": higher = better recall,
--- more scoring work; lower = faster, lower recall.
---
---   0 (default) -- auto = 512.
---   N           -- pin the beam at N.
---
--- Always clamped UP to the query's candidate count (a beam narrower
--- than the candidate count cannot fill it) and DOWN to the live
--- corpus size, so tiny indexes and huge LIMITs both stay coherent.
---
--- The measured frontier the 512 default comes from (32 vCPU
--- AVX-512, 1M rows, R@10 vs exact cosine GT, warm p50):
---
---   SIFT-1M (128d)    ef=64   R@10 0.943 /  1.25ms
---                     ef=512  R@10 0.990 /  5.19ms   <- default
---                     ef=2048 R@10 0.991 / 14.13ms
---   GIST-1M (960d)    ef=64   R@10 0.760 /  8.65ms
---                     ef=512  R@10 0.920 / 34.55ms   <- default
---                     ef=2048 R@10 0.966 / 93.44ms
---
--- At 128d 512 is the knee (within 0.001 R@10 of the 2048 ceiling at
--- 0.37x its p50). At 960d the curve has NOT plateaued by 2048, so 512
--- is a deliberate latency CAP, not a knee -- raise it explicitly if you
--- want 960d recall past 0.92 and can afford ~95ms.
---
--- NOTE (v2.2.0 migration): a 960d graph index under the DEFAULT
--- hi_dim_rerank = auto used to get an undocumented 3840-wide beam as a
--- side effect (R@10 0.971 at ~194ms p50). That is a recall regression
--- here, deliberately -- `SET turbovec.graph_ef = 3840` reproduces it
--- exactly, now as an explicit, documented choice.
---
--- HONEST SCALE LIMIT: at 1M rows the FLAT kind beats the graph on both
--- recall AND latency on both corpora (SIFT-1M flat 0.993/0.96ms; GIST-1M
--- flat 0.997/5.91ms). turbovec's SIMD full scan is one linear sweep at
--- memory bandwidth; the graph does ~ef scattered gathers with a serial
--- hop dependency. Prefer flat/IVF at this scale. The graph's measured
--- win is CONCURRENCY scaling: flat goes 713->1313 qps from 1->8 clients
--- (1.8x, bandwidth-bound) while the graph goes 688->4906 (7.1x).
---
--- Recall is a pure function of the BEAM, not of dim: the same beam
--- gives the same recall whatever turbovec.hi_dim_rerank is set to.
--- Through v2.1.0 that was NOT true -- the beam was (k * 4).max(64),
--- i.e. a function of the candidate count, so hi_dim_rerank = auto
--- (whose real job is the flat/IVF exact-rerank WINDOW at dim >= 256)
--- set the graph's beam as a side effect. Symptom: an INVERTED recall
--- cliff, where 128d (below the rerank threshold, beam stuck at the 64
--- floor) was the WORST at R@10 0.720 while 512d looked perfect, and
--- recall collapsed at EVERY dim with hi_dim_rerank = off. The beam is
--- now independent, so the two knobs no longer interact.
---
--- Pure scan-time knob: no wire-format change, no REINDEX -- a graph
--- index built by any 2.x binary honours it immediately.
-SET turbovec.graph_ef = 0;   -- 0=auto(512) | N=pin the beam
-```
-
-### `turbovec.graph_build_partitions`
-
-```sql
--- Phase G-2d(a) (v1.26.0). Build-time knob for the graph index kind
--- (WITH (graph = true)) ONLY. The single-pass Vamana build is serial
--- by necessity (each insertion navigates the graph every prior
--- insertion left) and does not complete in a usable time at millions
--- of rows. The partitioned build splits the corpus into P shards,
--- builds each shard's sub-graph IN PARALLEL across the build pool,
--- then stitches them with a parallel cross-shard refinement pass --
--- ~8x faster (P=16, 200k rows, 8-core) and, because the refinement
--- pass's greedy search over the merged graph surfaces better
--- cross-shard neighbours than incremental insertion, it MATCHES or
--- BEATS the single-pass build's recall (0.958 -> 0.996 R@10 in a
--- findable regime), not a speed-for-recall trade.
---
--- It emits the IDENTICAL on-disk CSR shape a single-pass build does:
--- no wire-format change, no REINDEX, and it only affects how NEW
--- graph indexes are built (existing ones are untouched). Bit-identical
--- for a fixed (corpus, seed, P) and across build-pool sizes.
---
---   -1 (default)   -- derive P from corpus size + build-pool budget
---                     (single-pass below a size threshold where the
---                     serial build is already fast enough).
---   0 or 1         -- force the single-pass reference build.
---   N (>= 2)       -- force N shards (capped by corpus size).
--- Composes with turbovec.build_parallelism (the pool size the shards
--- and the refinement pass fan across).
-SET turbovec.graph_build_partitions = -1;  -- -1=auto | 0 or 1=single-pass | N=shards
 ```
 
 ### `turbovec.allowlist`

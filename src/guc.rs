@@ -15,9 +15,6 @@ use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
 
 pub static BIT_WIDTH_DEFAULT: GucSetting<i32> = GucSetting::<i32>::new(4);
 pub static CACHE_SIZE_MB: GucSetting<i32> = GucSetting::<i32>::new(256);
-/// Deprecated: nothing reads it.  Registered so that configurations that set it
-/// stay valid.
-pub static WARN_ON_REBUILD: GucSetting<bool> = GucSetting::<bool>::new(true);
 pub static NORMALIZE_ON_INSERT: GucSetting<bool> = GucSetting::<bool>::new(true);
 pub static SEARCH_K: GucSetting<i32> = GucSetting::<i32>::new(32);
 /// S4: the exact-rerank candidate window is `user_count * this`,
@@ -308,59 +305,6 @@ fn coarse_graph_decide(mode: CoarseGraphMode, lists: usize) -> bool {
     }
 }
 
-/// Live-GUC entry: resolve the partitioned-graph-build shard count
-/// `P` for a corpus of `n` rows, given the resolved build-pool thread
-/// count. Returns `1` (single-pass) or `>= 2` (partitioned). Factored
-/// through the pure [`graph_build_partitions_decide`] so the policy is
-/// unit-testable without a live GUC or rayon pool.
-pub fn graph_build_partitions(n: usize, pool_threads: usize) -> usize {
-    graph_build_partitions_decide(GRAPH_BUILD_PARTITIONS.get(), n, pool_threads)
-}
-
-/// Pure decision for [`graph_build_partitions`]. `setting` is the raw
-/// `turbovec.graph_build_partitions` GUC value:
-/// - `-1` = auto: single-pass below
-///   [`crate::index::graph::GRAPH_PARTITION_MIN_ROWS`], else
-///   `clamp(n / GRAPH_TARGET_SHARD_ROWS, 2, pool_threads * K)`.
-/// - `0`/`1` = force single-pass (returns `1`).
-/// - `N >= 2` = force `N` shards, but still capped so a shard never
-///   holds fewer than a sane minimum (a corpus too small to split into
-///   `N` non-trivial shards falls back toward single-pass / fewer
-///   shards) — `min(N, max(1, n / GRAPH_MIN_SHARD_ROWS))`.
-///
-/// Never returns 0. `P == 1` means "single-pass".
-pub fn graph_build_partitions_decide(setting: i32, n: usize, pool_threads: usize) -> usize {
-    use crate::index::graph::{
-        GRAPH_MIN_SHARD_ROWS, GRAPH_PARTITION_MIN_ROWS, GRAPH_TARGET_SHARD_ROWS,
-    };
-    // A corpus that can't even fill two minimum shards is single-pass
-    // regardless of the knob (splitting it just adds stitch overhead
-    // for no parallel win, and tiny shards under-recall).
-    let max_shards_by_size = (n / GRAPH_MIN_SHARD_ROWS).max(1);
-    match setting {
-        // Force single-pass.
-        0 | 1 => 1,
-        // Auto.
-        -1 => {
-            if n < GRAPH_PARTITION_MIN_ROWS {
-                return 1;
-            }
-            let pool = pool_threads.max(1);
-            let by_target = (n / GRAPH_TARGET_SHARD_ROWS).max(2);
-            // Cap by both the pool budget (K=4: oversharding past the
-            // core count keeps the pool busy while shards finish
-            // unevenly AND makes each shard's single-pass build cheaper
-            // per row — the measured sweet spot is ~2*cores, K=4 gives
-            // headroom) and the corpus size.
-            by_target.min(pool * 4).min(max_shards_by_size).max(1)
-        }
-        // Explicit N < 0 other than -1 is nonsensical; treat as auto.
-        n_neg if n_neg < 0 => graph_build_partitions_decide(-1, n, pool_threads),
-        // Force exactly N shards, capped so shards stay non-trivial.
-        n_forced => (n_forced as usize).min(max_shards_by_size).max(1),
-    }
-}
-
 /// Decide whether an IVF scan should be served cell-scoped given the
 /// mode and the index's codes size. `auto` goes cell-scoped when the
 /// codes exceed [`AUTO_OOC_FRACTION`] of `turbovec.cache_size_mb`
@@ -544,85 +488,6 @@ pub static IVF_USE_EMEANS: GucSetting<bool> = GucSetting::<bool>::new(true);
 /// recall return. Ignored when `turbovec.ivf_use_emeans` is off.
 pub static IVF_EMEANS_EPOCHS: GucSetting<i32> = GucSetting::<i32>::new(4);
 
-/// Phase G-2d(a): number of partitions/shards for the parallel
-/// (partition -> build shards -> stitch) graph-kind build
-///. Single-pass Vamana is
-/// inherently serial (each node's greedy search navigates the graph
-/// every prior insertion left, and the per-hop candidate batches are
-/// too small to amortise rayon fork-join — the measured G-2c finding),
-/// so it does not scale to 5M+ rows (>2.5h, incomplete — the G-2d gate
-/// couldn't run). The partitioned build is embarrassingly parallel:
-/// split the shuffled insertion order into `P` contiguous shards,
-/// build each shard's sub-graph IN PARALLEL, then a cross-shard
-/// refinement pass stitches them into one navigable graph.
-///
-/// `0`/`1` force the single-pass [`crate::index::graph::build_vamana`]
-/// (the reference build, kept intact for small corpora + determinism
-/// debugging). `auto` (the default) derives `P` from the corpus size:
-/// single-pass below
-/// [`crate::index::graph::GRAPH_PARTITION_MIN_ROWS`], else
-/// `P = clamp(n / GRAPH_TARGET_SHARD_ROWS, 2, pool * K)` so each
-/// shard's single-pass build is minutes not hours. A positive `N`
-/// forces exactly `N` shards (still falling back to single-pass if `N
-/// <= 1` or the corpus is too small to shard).
-///
-/// No wire-format change: the partitioned build emits the SAME on-disk
-/// CSR shape the single-pass build does. Deterministic for a fixed
-/// (corpus, seed, P) — the partition assignment, per-shard builds
-/// (index-ordered `par_iter` collect) and the stitch (fixed id order,
-/// staged-then-applied writes) are all functions of the input, not
-/// thread scheduling. See [`graph_build_partitions_decide`].
-pub static GRAPH_BUILD_PARTITIONS: GucSetting<i32> = GucSetting::<i32>::new(-1);
-
-/// Scan-time beam width (`ef_search`) for the graph index kind — the
-/// graph's recall/latency dial, the direct analogue of
-/// `hnsw.ef_search` / `turbovec.probes`.
-///
-/// `0` (the default) = auto =
-/// [`crate::index::graph::GRAPH_SCAN_EF_DEFAULT`]; a positive `N`
-/// pins the beam at `N`. Always clamped up to the query's candidate
-/// count (a beam narrower than the candidate count cannot fill it)
-/// and down to the live corpus size.
-///
-/// **Why this is its own knob (v2.2.0).** Through v2.1.0 the beam was
-/// `(k * 4).max(64)`, i.e. a function of the candidate count
-/// `scan.rs` computed — which meant `turbovec.hi_dim_rerank = auto`
-/// (whose actual job is widening the flat/IVF *exact-rerank window*
-/// for `dim >= 256`) silently set the graph's beam as a SIDE EFFECT.
-/// The visible symptom was an inverted recall "cliff": with
-/// `hi_dim_rerank = auto` the graph's WORST recall was at LOW dim
-/// (128d R@10 0.720, because 128d is below the rerank threshold so
-/// the beam stayed at the 64 floor) while 384/512d looked great
-/// (0.99/1.00, because the inflated candidate count multiplied the
-/// beam up); with `hi_dim_rerank = off` recall collapsed at EVERY dim
-/// (~0.40). Recall was never dim-dependent at all — it was
-/// beam-dependent, and the beam was being set by an unrelated knob.
-/// Making it absolute and explicit fixes both halves.
-pub static GRAPH_EF: GucSetting<i32> = GucSetting::<i32>::new(0);
-
-/// Live-GUC entry: resolve the graph kind's scan-time beam width for
-/// a query asking for `k` candidates against an `n`-row graph.
-/// Factored through the pure [`graph_scan_ef_decide`] so the policy is
-/// unit-testable without a live GUC.
-pub fn graph_scan_ef(k: usize, n: usize) -> usize {
-    graph_scan_ef_decide(GRAPH_EF.get(), k, n)
-}
-
-/// Pure decision for [`graph_scan_ef`]. `setting` is the raw
-/// `turbovec.graph_ef` value: `<= 0` = auto
-/// ([`crate::index::graph::GRAPH_SCAN_EF_DEFAULT`]), `N > 0` = pin the
-/// beam at `N`. The result is clamped to `[k, n]` (never narrower
-/// than the candidate count it must fill, never wider than the
-/// corpus) — except for `n == 0`, where it is 0.
-pub fn graph_scan_ef_decide(setting: i32, k: usize, n: usize) -> usize {
-    let want = if setting > 0 {
-        setting as usize
-    } else {
-        crate::index::graph::GRAPH_SCAN_EF_DEFAULT
-    };
-    want.max(k).min(n)
-}
-
 /// IVF fine-scan intra-query parallelism (item #2 of the IVF-scaling
 /// work). The IVF out-of-core scan gathers the probed cells into one
 /// compact contiguous code buffer on the backend thread, then fine-
@@ -777,15 +642,6 @@ pub fn register_gucs() {
         &CACHE_SIZE_MB,
         0,
         65_536,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-
-    GucRegistry::define_bool_guc(
-        c_str(b"turbovec.warn_on_rebuild\0"),
-        c_str(b"Deprecated, has no effect.\0"),
-        c_str(b"Accepted so that existing configurations stay valid.\0"),
-        &WARN_ON_REBUILD,
         GucContext::Userset,
         GucFlags::default(),
     );
@@ -983,19 +839,6 @@ pub fn register_gucs() {
     );
 
     GucRegistry::define_int_guc(
-        c_str(b"turbovec.graph_build_partitions\0"),
-        c_str(b"Shards for the parallel graph-kind build: -1 = auto, 0/1 = single-pass, N = force N shards.\0"),
-        c_str(
-            b"Phase G-2d(a). The single-pass Vamana graph build is inherently serial (each node's greedy search navigates the graph every prior insertion left) and does not scale to millions of rows. This partitioned build splits the shuffled insertion order into P contiguous shards, builds each shard's sub-graph in parallel across turbovec.build_parallelism's pool, then a cross-shard refinement pass stitches them into one navigable graph. -1 (the default) derives P from the corpus size (single-pass below a threshold, else clamp(n / target_shard_rows, 2, pool*4)); 0 or 1 force the serial single-pass build (kept for small corpora and determinism debugging); a positive N forces N shards. Deterministic for a fixed (corpus, seed, P). The on-disk CSR bytes are the same shape a single-pass build emits (no wire change, no REINDEX) \xe2\x80\x94 only build wall-clock and the graph's exact adjacency change.\0",
-        ),
-        &GRAPH_BUILD_PARTITIONS,
-        -1,
-        4096,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-
-    GucRegistry::define_int_guc(
         c_str(b"turbovec.scan_parallelism\0"),
         c_str(b"OS threads one index scan may use (0 = auto = 1 one core per query; set to core count for single-query latency).\0"),
         c_str(
@@ -1004,19 +847,6 @@ pub fn register_gucs() {
         &SCAN_PARALLELISM,
         0,
         128,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-
-    GucRegistry::define_int_guc(
-        c_str(b"turbovec.graph_ef\0"),
-        c_str(b"Scan-time beam width (ef_search) for graph-kind indexes (0 = auto = 512).\0"),
-        c_str(
-            b"The graph kind's recall/latency dial, the direct analogue of hnsw.ef_search (and of turbovec.probes for IVF). A graph query is a greedy beam search: it keeps the `ef` best candidates seen so far and stops once the best unexpanded candidate can no longer improve that set, so `ef` is how much of the graph one query is allowed to explore. Higher = better recall, more scoring work per query; lower = faster, lower recall. 0 (the default) = auto = 512, chosen from the measured recall-vs-latency frontier at 1M scale on SIFT-128 and GIST-960 (R@10 is a pure function of the beam and plateaus by ~512 on both). Always clamped up to the query's candidate count (turbovec.search_k * oversample, and turbovec.hi_dim_rerank's floor where it applies -- a beam narrower than the candidate count could not fill it) and down to the live corpus size. This knob is ABSOLUTE and independent of the candidate count on purpose: through v2.1.0 the beam was (k * 4).max(64), so turbovec.hi_dim_rerank = auto (whose real job is the flat/IVF exact-rerank window at dim >= 256) set the graph's beam as a side effect, which showed up as an INVERTED recall cliff (128d, below the rerank threshold, was the WORST at R@10 0.720 while 512d looked perfect) and as a recall collapse at every dim with hi_dim_rerank = off. No effect on flat or IVF indexes, and never changes on-disk bytes -- this is a pure scan-time knob, so a graph index built by any 2.x binary honours it with no REINDEX.\0",
-        ),
-        &GRAPH_EF,
-        0,
-        1_000_000,
         GucContext::Userset,
         GucFlags::default(),
     );
@@ -1064,65 +894,6 @@ const fn c_str(bytes: &'static [u8]) -> &'static CStr {
     match CStr::from_bytes_with_nul(bytes) {
         Ok(s) => s,
         Err(_) => panic!("missing trailing NUL in GUC string"),
-    }
-}
-
-#[cfg(test)]
-mod graph_ef_tests {
-    use super::graph_scan_ef_decide;
-    use crate::index::graph::GRAPH_SCAN_EF_DEFAULT;
-
-    /// `0` (and any non-positive) = auto = the measured default beam.
-    #[test]
-    fn auto_uses_the_measured_default() {
-        let n = 1_000_000;
-        assert_eq!(graph_scan_ef_decide(0, 10, n), GRAPH_SCAN_EF_DEFAULT);
-        assert_eq!(graph_scan_ef_decide(-1, 10, n), GRAPH_SCAN_EF_DEFAULT);
-    }
-
-    /// A positive setting pins the beam exactly.
-    #[test]
-    fn positive_setting_pins_the_beam() {
-        let n = 1_000_000;
-        assert_eq!(graph_scan_ef_decide(64, 10, n), 64);
-        assert_eq!(graph_scan_ef_decide(2048, 10, n), 2048);
-    }
-
-    /// The beam is floored at the candidate count: a beam narrower
-    /// than `k` could never hold `k` results.
-    #[test]
-    fn floored_at_the_candidate_count() {
-        let n = 1_000_000;
-        assert_eq!(graph_scan_ef_decide(64, 500, n), 500);
-        assert_eq!(graph_scan_ef_decide(0, 5_000, n), 5_000);
-    }
-
-    /// The beam never exceeds the corpus.
-    #[test]
-    fn capped_at_the_corpus() {
-        assert_eq!(graph_scan_ef_decide(0, 10, 100), 100);
-        assert_eq!(graph_scan_ef_decide(4096, 10, 50), 50);
-        // Degenerate: an empty corpus yields a zero beam, not a panic.
-        assert_eq!(graph_scan_ef_decide(0, 10, 0), 0);
-    }
-
-    /// The whole POINT of the v2.2.0 decoupling: the resolved beam is
-    /// a function of `(setting, k, n)` ONLY -- there is no
-    /// `hi_dim_rerank` or `dim` input, so no rerank mode and no
-    /// dimensionality can move it. Through v2.1.0 the beam WAS a
-    /// function of the candidate count, which `hi_dim_rerank = auto`
-    /// inflated for `dim >= 256`.
-    #[test]
-    fn beam_signature_admits_no_dim_or_rerank_input() {
-        // Repeated identical calls are the strongest statement the
-        // type system lets us make here: whatever the session's
-        // hi_dim_rerank / index dim, this is the resolved beam.
-        for k in [1usize, 10, 32, 100] {
-            let a = graph_scan_ef_decide(0, k, 1_000_000);
-            let b = graph_scan_ef_decide(0, k, 1_000_000);
-            assert_eq!(a, b);
-            assert_eq!(a, GRAPH_SCAN_EF_DEFAULT.max(k));
-        }
     }
 }
 
@@ -1196,75 +967,6 @@ mod coarse_graph_tests {
             CoarseGraphMode::Auto,
             GRAPH_MIN_LISTS + 1
         ));
-    }
-}
-
-#[cfg(test)]
-mod graph_build_partitions_tests {
-    use super::graph_build_partitions_decide;
-    use crate::index::graph::{
-        GRAPH_MIN_SHARD_ROWS, GRAPH_PARTITION_MIN_ROWS, GRAPH_TARGET_SHARD_ROWS,
-    };
-
-    #[test]
-    fn zero_and_one_force_single_pass() {
-        assert_eq!(graph_build_partitions_decide(0, 10_000_000, 32), 1);
-        assert_eq!(graph_build_partitions_decide(1, 10_000_000, 32), 1);
-    }
-
-    #[test]
-    fn auto_is_single_pass_below_threshold() {
-        assert_eq!(
-            graph_build_partitions_decide(-1, GRAPH_PARTITION_MIN_ROWS - 1, 32),
-            1
-        );
-    }
-
-    #[test]
-    fn auto_shards_above_threshold_and_respects_pool_and_size_caps() {
-        // Big corpus, big pool: bounded by n / target and by pool*2.
-        let n = 5_000_000;
-        let pool = 32;
-        let p = graph_build_partitions_decide(-1, n, pool);
-        assert!(p >= 2, "auto must shard a 5M corpus, got {p}");
-        assert!(p <= pool * 4, "P={p} exceeded pool*4 cap");
-        assert!(
-            p <= (n / GRAPH_TARGET_SHARD_ROWS).max(2),
-            "P={p} exceeded n/target cap"
-        );
-        // Small pool caps harder.
-        let p2 = graph_build_partitions_decide(-1, n, 2);
-        assert!(p2 <= 8, "small pool should cap P low, got {p2}");
-        assert!(p2 >= 2);
-    }
-
-    #[test]
-    fn forced_n_is_capped_by_corpus_size() {
-        // Ask for 100 shards on a corpus that can only fill a few
-        // minimum shards -> capped down.
-        let n = GRAPH_MIN_SHARD_ROWS * 3;
-        let p = graph_build_partitions_decide(100, n, 32);
-        assert_eq!(p, 3, "forced N must cap at n / GRAPH_MIN_SHARD_ROWS");
-        // A tiny corpus forced to shard collapses to single-pass.
-        assert_eq!(
-            graph_build_partitions_decide(100, GRAPH_MIN_SHARD_ROWS - 1, 32),
-            1
-        );
-    }
-
-    #[test]
-    fn forced_n_honored_when_corpus_is_large() {
-        let n = GRAPH_MIN_SHARD_ROWS * 50;
-        assert_eq!(graph_build_partitions_decide(8, n, 4), 8);
-    }
-
-    #[test]
-    fn never_returns_zero() {
-        for setting in [-5, -1, 0, 1, 2, 1000] {
-            for n in [0usize, 1, 100, 10_000, 5_000_000] {
-                assert!(graph_build_partitions_decide(setting, n, 8) >= 1);
-            }
-        }
     }
 }
 

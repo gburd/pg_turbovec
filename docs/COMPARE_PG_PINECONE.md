@@ -85,8 +85,8 @@ pg_turbovec's positioning docs make against HNSW.
    no 19 yet, and nothing below 17.  For anyone not on 17/18 this is decisive.
 
 2. **More index kinds and tunable precision.**  pg_turbovec ships flat, IVF,
-   ColBERT (multivector), and a 1/2/4-bit quantization knob (`bit_width`), plus
-   a graph kind (deprecated).  pg_pinecone's native engine is one shape: IVF +
+   ColBERT (multivector), and a 1/2/4-bit quantization knob (`bit_width`).
+   pg_pinecone's native engine is one shape: IVF +
    RaBitQ at ~1 bit/dim.  For a workload that wants 4-bit precision, or exact
    flat below ~1M, or multivector, pg_turbovec has a lever pg_pinecone does not.
 

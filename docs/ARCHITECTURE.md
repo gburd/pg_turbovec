@@ -176,7 +176,6 @@ pg_turbovec/
 │   │   ├── build_pool.rs       # bounded rayon pool for builds
 │   │   ├── ivf.rs              # coarse training, cells, probing
 │   │   ├── onebit.rs           # 1-bit sign quantization
-│   │   ├── graph.rs            # Vamana graph kind (deprecated)
 │   │   ├── filter.rs           # filter column
 │   │   ├── insert.rs           # aminsert (deferred-commit path)
 │   │   ├── scan.rs             # ambeginscan / amrescan / amgettuple / amendscan
@@ -397,8 +396,7 @@ Validation in `amoptions`:
   `(2..=4).contains`); `1` = sign binary quantization (BQ), a distinct
   scan path (Hamming coarse + exact heap rerank), NOT TurboQuant —
   turbovec hard-rejects `bit_width < 2`. See `docs/ONEBIT_BQ.md`.
-  `bit_width = 1` is rejected with `graph = true` (the BQ scan kernel is
-  flat/IVF only); it COMPOSES with `lists = N` (cell-contiguous sign
+  It COMPOSES with `lists = N` (cell-contiguous sign
   codes + per-cell Hamming; see `docs/ONEBIT_BQ.md` §7). The GUC *default*
   (`turbovec.bit_width_default`) stays `2..=4` — BQ is opt-in, never a
   default.
@@ -622,9 +620,8 @@ ambulkdelete `ShareUpdateExclusiveLock` — unchanged.
 ## 9. GUCs
 
 `src/guc.rs` registers them;
-[`PRODUCTION.md`](PRODUCTION.md#configuration-gucs) lists all 24 with their
+[`PRODUCTION.md`](PRODUCTION.md#configuration-gucs) lists all 21 with their
 defaults and ranges.  All are `USERSET`: settable per session.
-`turbovec.warn_on_rebuild` is deprecated and has no effect.
 
 ---
 

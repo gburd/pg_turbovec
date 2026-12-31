@@ -131,15 +131,14 @@ unsafe fn ambulkdelete_relfile(
     debug_assert_eq!(ids.len() as u64, meta.n_vectors);
 
     let tombstones = relfile::read_tombstones(index, &meta);
+    // These kinds leave dead rows in place; the others remove them.
+    let tombstoning = meta.has_ivf() || meta.is_bq();
     let mut dead_slots: Vec<usize> = Vec::new();
     for (slot, &id) in ids.iter().enumerate() {
-        // A retired slot holds no row.  The write that retired it also set its
-        // tombstone bit, unless it was cut short in between.
-        if relfile::is_retired_id(id) {
-            if tombstones
-                .get(slot / 8)
-                .is_none_or(|b| b >> (slot % 8) & 1 == 0)
-            {
+        if relfile::is_dead_slot(slot, id, &tombstones) {
+            // Dead already.  The write that retires a slot also sets its
+            // tombstone bit, unless it was cut short in between.
+            if !tombstoning || !relfile::is_dead_slot(slot, 0, &tombstones) {
                 dead_slots.push(slot);
             }
             continue;
@@ -178,41 +177,12 @@ unsafe fn ambulkdelete_relfile(
     // cells stay contiguous, the directory stays valid, `has_ivf()`
     // stays true, and the scan masks the tombstoned slots out. A
     // future REINDEX compacts the dead space.
-    if meta.has_ivf() {
+    // A 1-bit index does the same: it has no scales chain to swap in.
+    if tombstoning {
         let next_version = meta.am_version.saturating_add(1);
-        let total_dead = ivf_tombstone_dead(index, &meta, &dead_slots, next_version);
+        let total_dead = tombstone_dead(index, &meta, &dead_slots, next_version);
         // n_vectors is unchanged (dead rows stay on disk as
         // tombstones); report the live count for the planner.
-        let live = meta.n_vectors.saturating_sub(total_dead);
-        relfile::unlock_relfile_write(index);
-        (*stats).num_index_tuples = live as f64;
-        (*stats).tuples_removed += dead_count as f64;
-        return stats;
-    }
-
-    // Phase G-2b: graph indexes tombstone exactly like IVF (see the
-    // module doc's "IVF indexes tombstone instead of swap-removing"
-    // section above, and 's "VACUUM (all
-    // graph phases)" note). Swap-remove would move the last live
-    // slot into a deleted hole, silently invalidating every
-    // adjacency-chain neighbor id that pointed at the moved-from or
-    // moved-to slot (the graph has no notion of "this slot's
-    // identity changed"). Instead we leave every row and the whole
-    // adjacency chain untouched and OR the newly dead slots into the
-    // SAME per-slot tombstone bitmap chain IVF uses (the storage
-    // helpers in relfile.rs are already generic over slot index,
-    // not IVF-specific). The scan path (`scan.rs` / `graph.rs`)
-    // excludes tombstoned slots from traversal and results.
-    // A 1-bit sign-BQ index takes the same tombstone-only path as the
-    // graph kind, for the same reason: compacting would mean rewriting the
-    // whole packed codes chain and renumbering every slot, and
-    // `graph_tombstone_dead` is already generic over slot index (it does
-    // pure bitmap arithmetic, nothing graph-specific). Naming it `graph_*`
-    // is now a misnomer, kept to avoid churning the graph paths while that
-    // kind is being deprecated.
-    if meta.is_graph() || meta.is_bq() {
-        let next_version = meta.am_version.saturating_add(1);
-        let total_dead = graph_tombstone_dead(index, &meta, &dead_slots, next_version);
         let live = meta.n_vectors.saturating_sub(total_dead);
         relfile::unlock_relfile_write(index);
         (*stats).num_index_tuples = live as f64;
@@ -254,6 +224,11 @@ unsafe fn ambulkdelete_relfile(
     // v1.29.1 corruption fix #3: the exclusive relfile-rewrite lock is
     // held from the top of this function (across the ids read + dead-
     // slot computation), so no concurrent flush can move a slot under us.
+    let meta = if meta.is_graph() || meta.tombstone_bytes > 0 {
+        relfile::retire_tombstoned(index, &meta, &ids, &tombstones)
+    } else {
+        meta
+    };
     let mut version = meta.am_version;
     let mut alive: u64 = meta.n_vectors;
     #[cfg(any(test, feature = "pg_test"))]
@@ -351,7 +326,7 @@ unsafe fn ambulkdelete_relfile(
 /// # Safety
 ///
 /// Caller holds an exclusive relation lock (VACUUM does).
-unsafe fn ivf_tombstone_dead(
+unsafe fn tombstone_dead(
     index: pg_sys::Relation,
     meta: &MetaPageData,
     dead_slots: &[usize],
@@ -373,101 +348,6 @@ unsafe fn ivf_tombstone_dead(
     }
     let total_dead: u64 = bitmap.iter().map(|b| b.count_ones() as u64).sum();
     relfile::write_tombstones_and_meta(index, meta, &bitmap, new_am_version);
-    total_dead
-}
-
-/// Graph tombstone path (Phase G-2b). Identical shape to
-/// [`ivf_tombstone_dead`] — reads any existing tombstone bitmap, ORs
-/// in the newly `dead_slots`, and persists the merged bitmap via
-/// [`relfile::write_tombstones_and_meta`] without moving a row or
-/// touching the adjacency chain.
-///
-/// One graph-specific wrinkle: if the tombstoned set includes the
-/// current `graph_entry_point` (the slot `graph_search` starts every
-/// traversal from), a dead entry point would leave the scan path
-/// starting from a node it must never return or expand through. We
-/// pick a fallback here — the first still-live slot (ascending slot
-/// order) — and stamp it onto the meta page in the SAME write as the
-/// tombstone bitmap, so there is never a moment where a persisted
-/// meta page points at a dead entry point. If every slot is dead the
-/// entry point is left at 0 (meaningless but harmless: any query
-/// against a fully-dead corpus is degenerate regardless).
-///
-/// Returns the TOTAL number of tombstoned (dead) slots after the
-/// merge.
-///
-/// # Safety
-///
-/// Caller holds an exclusive relation lock (VACUUM does).
-unsafe fn graph_tombstone_dead(
-    index: pg_sys::Relation,
-    meta: &MetaPageData,
-    dead_slots: &[usize],
-    new_am_version: u32,
-) -> u64 {
-    let n_bytes = (meta.n_vectors as usize).div_ceil(8);
-    let mut bitmap = relfile::read_tombstones(index, meta);
-    if bitmap.len() < n_bytes {
-        bitmap.resize(n_bytes, 0u8);
-    }
-    for &slot in dead_slots {
-        if slot >= meta.n_vectors as usize {
-            continue;
-        }
-        bitmap[slot / 8] |= 1u8 << (slot % 8);
-    }
-    let total_dead: u64 = bitmap.iter().map(|b| b.count_ones() as u64).sum();
-
-    let is_dead = |slot: usize| -> bool {
-        let byte = slot / 8;
-        byte < bitmap.len() && (bitmap[byte] >> (slot % 8)) & 1 != 0
-    };
-    // Robustness fix for a real degenerate case in the entry-point
-    // fallback: checking ONLY "is the entry point itself dead" is
-    // not enough. `graph_search` starts its FIRST hop by expanding
-    // the entry point's out-edges; if the entry point survives but
-    // EVERY one of its neighbors is now tombstoned, that first
-    // expansion yields zero live candidates and the search
-    // terminates immediately, returning (at best) just the entry
-    // point itself. Treat "entry point has no live out-neighbor" as
-    // equally disqualifying as "entry point itself is dead".
-    // (Discovered while chasing a separate test-data-generation bug
-    // -- an uncorrelated `random()` subquery that made every test
-    // row identical -- but this guard stands on its own: a
-    // low-degree entry point whose only edges get tombstoned is a
-    // genuine dead-end regardless of the corpus.)
-    let adjacency = relfile::read_graph_adjacency(index, meta);
-    let entry_has_live_neighbor = adjacency.as_ref().is_some_and(|adj| {
-        let ep = meta.graph_entry_point as usize;
-        ep < adj.n() && adj.neighbors_of(ep).iter().any(|&nb| !is_dead(nb as usize))
-    });
-    let entry_needs_fallback = is_dead(meta.graph_entry_point as usize) || !entry_has_live_neighbor;
-    let entry_meta = if entry_needs_fallback {
-        // Fallback candidate: the first live slot that ALSO has at
-        // least one live out-neighbor (so the new entry point can
-        // actually expand on its first hop), falling back further to
-        // just "the first live slot" if no such node exists (a
-        // heavily-fragmented graph -- still better than a
-        // provably-dead-end entry point, and `graph_search` itself
-        // degrades gracefully to "just the entry point" rather than
-        // panicking either way).
-        let fallback = adjacency
-            .as_ref()
-            .and_then(|adj| {
-                (0..meta.n_vectors as usize).find(|&s| {
-                    !is_dead(s) && adj.neighbors_of(s).iter().any(|&nb| !is_dead(nb as usize))
-                })
-            })
-            .or_else(|| (0..meta.n_vectors as usize).find(|&s| !is_dead(s)))
-            .unwrap_or(0) as u32;
-        MetaPageData {
-            graph_entry_point: fallback,
-            ..*meta
-        }
-    } else {
-        *meta
-    };
-    relfile::write_tombstones_and_meta(index, &entry_meta, &bitmap, new_am_version);
     total_dead
 }
 

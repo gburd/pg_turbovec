@@ -611,29 +611,8 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
                         // 1-bit sign-BQ: its own chain shape (no scales,
                         // codebook, rotation or blocked chain) and its own
                         // Hamming scorer, so it must be dispatched before
-                        // every TurboQuant-shaped path below. Mutually
-                        // exclusive with graph/IVF by construction (the
-                        // reloption validator rejects graph + 1-bit, and
-                        // ambuild rejects lists + 1-bit).
+                        // every TurboQuant-shaped path below.
                         install_bq_index((*scan).indexRelation, key, relfile_node, version_as_i64)
-                    } else if meta.has_graph() {
-                        // Phase G-2a: a graph index is never IVF (a
-                        // build never sets both), so this branch is
-                        // mutually exclusive with the out_of_core_
-                        // cell_scoped branch below. Always installs
-                        // the RAM-resident GraphIndex — G-2a is
-                        // explicitly a RAM-resident design (see
-                        // ); there is no
-                        // out-of-core graph path to fall back to.
-                        install_graph_index(
-                            (*scan).indexRelation,
-                            key,
-                            relfile_node,
-                            version_as_i64,
-                            n_in_index,
-                            dim_u32,
-                            bit_width_u8,
-                        )
                     } else if guc::out_of_core_cell_scoped(codes_bytes)
                         && meta.has_ivf()
                         // wire v8: the OOC path needs a recorded codebook to
@@ -721,10 +700,6 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
         // recheck. It only ever RAISES the count -- an explicit
         // search_k/oversample override past the floor always wins --
         // and does nothing at low dim (where recall already plateaus).
-        // The user's own candidate count, before any hi_dim_rerank
-        // widening -- what the graph kind uses (see the graph arm
-        // below); `ceil(k_pref * oversample)`.
-        let k_user = ((k_pref as f64) * oversample).ceil() as usize;
         let k_oversampled = crate::guc::hi_dim_rerank_candidate_count(
             crate::guc::HI_DIM_RERANK.get(),
             dim,
@@ -734,7 +709,6 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
             crate::guc::RERANK_MULTIPLIER.get(),
         );
         let k = k_oversampled.min(n_live.max(1)).max(1);
-        let mut k_used = k;
 
         // Phase C operator-path allowlist: parse turbovec.allowlist
         // ONCE per scan (not per refill). None = unfiltered hot path.
@@ -754,7 +728,6 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
                 }
                 FilterPlan::Search { k: fk, probes: fp } => {
                     k = fk;
-                    k_used = fk;
                     probes = fp;
                 }
             }
@@ -774,25 +747,7 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
         //     whose slot order has diverged from the cell directory —
         //     search_masked returns None and we drop the mask).
         //
-        // Phase G-2a: a graph handle takes its own dedicated path
-        // (greedy beam search, not a cell mask) — checked first since
-        // it is mutually exclusive with the IVF/flat paths below.
-        let (scores, ids) = if let Some(g) = arc.graph() {
-            (*opaque).ivf = None;
-            // v2.2.0 decoupling: the graph kind takes the user's own
-            // candidate count, NOT `hi_dim_rerank`'s dim-scaled floor.
-            // `hi_dim_rerank` widens the flat/IVF *exact-rerank
-            // window* over a cell scan's quantized ranking; the graph
-            // has no cell scan, and through v2.1.0 that floor's only
-            // effect here was to multiply the graph's BEAM (`ef =
-            // (k * 4).max(64)`) at dim >= 256, i.e. the beam was set
-            // by an unrelated knob and left at the bare 64 floor
-            // below 128d. The beam is now `turbovec.graph_ef`
-            // (resolved in `GraphIndex::search`), so the graph's
-            // recall no longer depends on `hi_dim_rerank` at all.
-            k_used = k_user.min(n_live.max(1)).max(1);
-            g.search(&(*opaque).query, k_used)
-        } else {
+        let (scores, ids) = {
             let ivf_results = ivf_setup_and_search(
                 scan,
                 &arc,
@@ -817,11 +772,7 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
         };
         (*opaque).arc = Some(arc);
         (*opaque).n_live = n_live;
-        // `k_used` differs from `k` only on the graph path, which
-        // searches with the user's own candidate count rather than
-        // `hi_dim_rerank`'s floor; the iterative-refill schedule must
-        // double from what was ACTUALLY searched.
-        (*opaque).current_k = k_used;
+        (*opaque).current_k = k;
         populate_batch(opaque, &scores, &ids);
         (*opaque).cursor = 0;
         (*opaque).fetched = true;
@@ -997,7 +948,7 @@ unsafe fn install_whole_index(
     // Everything a scan uses must come from one state of the file, and the
     // index is sized from the meta page it was read with, not from the
     // caller's.
-    let (meta, ((codes, scales, ids), (tqplus_shift, tqplus_scale), cells, tombstones)) =
+    let (meta, ((codes, scales, ids), (tqplus_shift, tqplus_scale), cells, mut tombstones)) =
         relfile::read_consistent(rel, |m| {
             (
                 relfile::read_rows(rel, m),
@@ -1012,13 +963,20 @@ unsafe fn install_whole_index(
     // Fail loudly on a duplicate-id corrupt relfile (see
     // `assert_ids_unique_or_reindex`) instead of silently serving
     // mis-mapped scan results. ONLY for bijective kinds: a flat
-    // (`lists == 0`) or graph index has exactly one slot per id, so a
+    // (`lists == 0`) index has exactly one slot per id, so a
     // repeat is corruption. An IVF index (`lists > 0`) LEGITIMATELY
     // stores the same id in multiple slots (soft-assignment /
     // `assign_dups` places a vector in several cells), so uniqueness
     // must NOT be asserted there.
     if meta.lists == 0 {
         assert_ids_unique_or_reindex(rel, &ids);
+    }
+    // Retired slots hold no row, with or without a bitmap.
+    for (slot, id) in ids.iter().enumerate() {
+        if relfile::is_retired_id(*id) {
+            tombstones.resize(tombstones.len().max(slot / 8 + 1), 0);
+            tombstones[slot / 8] |= 1 << (slot % 8);
+        }
     }
 
     // All index data is read through PostgreSQL's buffer manager
@@ -1090,25 +1048,13 @@ unsafe fn read_cells(
     )
 }
 
-/// Phase G-2a: build and install a RAM-resident [`cache::GraphIndex`]
-/// for a `kind = KIND_GRAPH` index. The vector storage half is built
-/// EXACTLY like [`install_whole_index`] (a graph node's codes/
-/// scales/ids are identical to a flat index's row); the only new
-/// read is the adjacency chain.
-///
-/// # Safety
-///
-/// `rel` holds a live index relation reference; `meta` came from
-/// `relfile::read_meta(rel)` on the same relation and has
-/// `meta.has_graph() == true`.
-#[allow(clippy::too_many_arguments)]
 /// Build and install a RAM-resident [`cache::BqIndex`] for a 1-bit
 /// sign-BQ index (`kind = KIND_BQ`).
 ///
 /// Reads the packed sign codes, the ids chain, the persisted corpus mean
 /// and the tombstone bitmap under ONE outer shared rewrite lock -- the
 /// v1.29.1 monitor-consistency invariant, same as `install_whole_index`
-/// and `install_graph_index`, so the four reads are one snapshot.
+/// so the four reads are one snapshot.
 ///
 /// # Safety
 /// `rel` holds a live index relation reference; `meta` came from
@@ -1153,75 +1099,6 @@ unsafe fn install_bq_index(
     let bq = cache::BqIndex::new(codes, ids, mean, meta.dim as usize, tombstones).with_cells(cells);
     let bytes = bq.bytes();
     cache::scan_install_bq(key, bq, bytes, relfile_node, version_as_i64)
-}
-
-unsafe fn install_graph_index(
-    rel: pg_sys::Relation,
-    key: CacheKey,
-    relfile_node: u32,
-    version_as_i64: i64,
-    n_in_index: usize,
-    dim_u32: u32,
-    bit_width_u8: u8,
-) -> cache::ScanHandle {
-    let (meta, ((codes, scales, ids), (tqplus_shift, tqplus_scale), adjacency, tombstones)) =
-        relfile::read_consistent(rel, |m| {
-            (
-                relfile::read_rows(rel, m),
-                relfile::read_tqplus(rel, m),
-                relfile::try_read_graph_adjacency(rel, m),
-                relfile::read_tombstones(rel, m),
-            )
-        })
-        .unwrap_or_else(|| error!("turbovec: the index has no meta page"));
-    let meta = &meta;
-    // Graph indexes are bijective (one slot per node id), so a repeat
-    // is corruption. (IVF's legitimate soft-assign dups never reach
-    // this graph path.)
-    assert_ids_unique_or_reindex(rel, &ids);
-    let stored_index: cache::ReadOnlyIndex = if meta.has_prepared_layout() {
-        // Phase Q-0 (v7): recompute the SIMD-blocked layout from the
-        // packed codes (no longer persisted); see install_whole_index.
-        // wire v8 / turbovec 1.0.0: the codebook + rotation are derived
-        // from (bit_width, dim) at index-open, and the SIMD-blocked
-        // layout is recomputed from the packed codes inside
-        // `from_prepared_parts`' `prepare()` (no longer persisted). Only
-        // the per-index TQ+ calibration is read back (empty = identity
-        // for a pg_turbovec index, which never calibrates today).
-        cache::ReadOnlyIndex::from_prepared_parts(
-            meta.bit_width as usize,
-            meta.dim as usize,
-            meta.n_vectors as usize,
-            codes,
-            scales,
-            ids,
-            tqplus_shift,
-            tqplus_scale,
-        )
-    } else {
-        cache::ReadOnlyIndex::from_parts(
-            meta.bit_width as usize,
-            meta.dim as usize,
-            meta.n_vectors as usize,
-            codes,
-            scales,
-            ids,
-        )
-    };
-    let adjacency = adjacency
-        .unwrap_or_else(|e| error!("turbovec relfile: corrupt graph adjacency chain: {e}"))
-        .expect("install_graph_index: has_graph() was true but the adjacency chain is missing");
-    let graph_index = cache::GraphIndex::new(
-        std::sync::Arc::new(stored_index),
-        adjacency,
-        meta.graph_entry_point,
-        tombstones,
-    );
-    let bytes_per_vec = (dim_u32 as usize * bit_width_u8 as usize) / 8 + 4 + 64;
-    let adjacency_bytes =
-        (meta.graph_offsets_bytes + meta.graph_neighbors_bytes) as usize / n_in_index.max(1);
-    let total_bytes = (bytes_per_vec + adjacency_bytes) * (n_in_index.max(1));
-    cache::scan_install_graph(key, graph_index, total_bytes, relfile_node, version_as_i64)
 }
 
 /// Phase B-1/B-2: build and install an out-of-core cell-scoped
@@ -1300,7 +1177,7 @@ unsafe fn try_install_ooc(
     // NOTE: no duplicate-id check here — this is the out-of-core IVF
     // path (`lists > 0`), where the same id LEGITIMATELY appears in
     // multiple slots (soft-assignment across cells). Uniqueness is
-    // only required for the flat/graph kinds; see
+    // only required for the flat kind; see
     // `scan::assert_ids_unique_or_reindex`.
 
     let ooc = cache::OocIvfIndex::new(

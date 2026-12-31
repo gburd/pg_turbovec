@@ -15,8 +15,7 @@ vectors stay in the table for reranking. Supports:
 - **three index kinds**: a **flat** quantized scan (exact-recall-
   capable), an opt-in **IVF** layer (`WITH (lists = N)`) that is
   out-of-core end-to-end so a larger-than-RAM index can be built and
-  queried (a **Vamana navigable-graph** kind, `WITH (graph = true)`,
-  also exists but is **deprecated** — see below)
+  queried, and **ColBERT** token indexes
 - single-precision (`f32`) vectors with on-disk compression to ~16×
   smaller than `pgvector` at 4-bit
 - L2 distance (`<->`), inner product (`<#>`), cosine distance (`<=>`),
@@ -325,22 +324,6 @@ pre-AVX2-fix measurement artifact and is retracted (see
 - **IVF** (`WITH (lists = N)`) — cell-pruned scan, out-of-core capable.
   Measured ~17–24 ms warm p50 at 1 M × 1536-d (R@10 0.84–0.89), the
   practical latency config.
-- **Vamana graph** (`WITH (graph = true)`) — **DEPRECATED, scheduled for
-  removal.** It was added to chase HNSW's query latency while keeping
-  TurboQuant's compression, but measured at *matched recall* it never
-  delivers: its apparent sublinearity holds only at iso-*beam*, and once
-  recall is held equal the curves diverge rather than cross. Use the
-  default flat index below ~1 M vectors, or `WITH (lists = N)` (IVF) at
-  scale.
-
-  | corpus / target        | flat            | IVF                 | graph        |
-  |------------------------|-----------------|---------------------|--------------|
-  | SIFT-1M/128d, R@10 ≥0.95  | 0.98 ms, qps@8 1380 | 1.8 ms, qps@8 2039 | 26.2 ms, qps@8 299 |
-  | GIST-1M/960d, R@10 ≥0.95  | 5.88 ms, qps@8 279  | 11.3 ms, qps@8 480 | **unreachable** |
-  | GIST-10M/960d, R@10 ≥0.98 | 34.2 ms, qps@8 31   | 28.4 ms, qps@8 161 | **unreachable** |
-
-  It also loses on build time (57–90×), storage, and has no out-of-core
-  path. It is **IVF, not the graph**, that beats flat's O(n) wall.
 
 Use pg_turbovec when your workload is **cosine / inner-product semantic
 search that is storage-constrained** and you want full-precision re-ranking
@@ -354,8 +337,8 @@ Feature breakdown:
 | Feature                          | pg_turbovec       | pgvector + HNSW   |
 |----------------------------------|-------------------|-------------------|
 | Storage / 1536-dim row (2-bit)   | **≈ 412 B (measured)** | 8 192 B (measured) |
-| Latency at 1 M+ (raw)            | slower (flat O(n); IVF/graph prune) | **faster (sublinear HNSW)** |
-| Index kinds                      | flat, IVF (out-of-core), ColBERT, Vamana graph | HNSW, IVFFlat |
+| Latency at 1 M+ (raw)            | slower (flat O(n); IVF prunes) | **faster (sublinear HNSW)** |
+| Index kinds                      | flat, IVF (out-of-core), ColBERT | HNSW, IVFFlat |
 | Filtered search                  | In-kernel SIMD allowlist | Post-filter |
 | Index AM lifecycle               | CREATE / CIC / aminsert / ambulkdelete / VACUUM / REINDEX | same |
 | Distance ops indexed             | `<#>` `<=>` `<->` `<+>` (turbovec kernel) | `<->` `<#>` `<=>` `<+>` (HNSW + IVF) |
@@ -511,8 +494,7 @@ lists = N; otherwise flat.**
 > That is guidance about **when IVF is worth enabling**, not about what is
 > supported. `WITH (lists = N)` composes with **every** `bit_width` and always
 > has -- 4-bit IVF is the original IVF path, out-of-core end-to-end since
-> v1.13.0. The only combination the code rejects is `bit_width = 1` with
-> `graph = true`. If you are on 4-bit and want IVF, nothing is blocking you;
+> v1.13.0. If you are on 4-bit and want IVF, nothing is blocking you;
 > see [`docs/BQ_RECALL_BENCH.md`](docs/BQ_RECALL_BENCH.md) 0.6g for what to
 > expect and what has actually been measured. Note an `INSERT` into an existing
 IVF+BQ index appends rather than placing the row in its cell, which
@@ -953,12 +935,11 @@ nibble-LUT kernels (NEON, AVX2, AVX-512BW).
 
 ## Configuration
 
-`pg_turbovec` has 24 GUCs under `turbovec.*`, all settable per session.
+`pg_turbovec` has 21 GUCs under `turbovec.*`, all settable per session.
 [`docs/PRODUCTION.md`](docs/PRODUCTION.md#configuration-gucs) lists every one
 with its default and range, and has the tuning guidance.  Start with
 `turbovec.probes` (IVF recall against latency), `turbovec.search_k` (candidates
 per query) and `turbovec.scan_parallelism` (threads per query).
-`turbovec.warn_on_rebuild` is deprecated and has no effect.
 
 ```sql
 -- Compress harder during this session:

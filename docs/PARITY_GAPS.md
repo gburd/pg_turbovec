@@ -324,7 +324,7 @@ does not define arithmetic for `sparsevec`, so neither do we.
 | AM | pgvector | pg_turbovec |
 |----|----------|-------------|
 | `ivfflat` | ✓ (Lloyd k-means) | ✓ - `WITH (lists = N)`, TurboQuant-quantized, byte-deterministic, out-of-core |
-| `hnsw` | ✓ | **`WITH (graph = true)` exists but is DEPRECATED (v2.5.0) and scheduled for removal.** A real Vamana build + beam scan with verified recall, VACUUM-able and insert-able (v1.24.0), parallel-built (v1.26.0), with a tunable beam (`turbovec.graph_ef`, v2.2.0) — but the reason it was built never materialised. Measured at **matched recall** it loses on every user-visible axis: SIFT-1M/128d @R@10≥0.95 costs 26.2 ms/qps@8 299 versus flat 0.98 ms/1380 and IVF 1.8 ms/2039; at GIST-1M/960d ≥0.95 and GIST-10M/960d ≥0.98 the target is **unreachable** at any graph setting (10M ceiling 0.873 at 181 ms) while IVF hits 0.983 at 28.4 ms. Its apparent sublinearity holds only at iso-**beam** (p50 1.11× for a 10× corpus, but recall falls 0.605→0.472); at iso-recall the curves **diverge, never cross**. Also 57–90× slower to build, larger on disk, and no out-of-core path. **Use flat below ~1M and `WITH (lists = N)` (IVF) at scale** — it is IVF, not the graph, that beats flat's O(n) wall. Note the "60× parallel build speedup" was an artefact: `graph_build_partitions_decide` coupled shard count to thread count, and shards cost recall (GIST-1M R@10 0.920 at P=4 → 0.605 at P=83); threads at recall-preserving P buy <5×. |
+| `hnsw` | ✓ | None. A Vamana graph kind existed from v1.23.0 to v2.17.2 and was removed in v2.18.0. At matched recall it lost to flat and IVF: SIFT-1M/128d at R@10 ≥ 0.95 took 26.2 ms against 0.98 ms (flat) and 1.8 ms (IVF), and GIST-10M/960d at R@10 ≥ 0.98 was out of reach while IVF took 28.4 ms. It also built 57-90× slower and had no out-of-core path. Use flat below ~1M rows and `WITH (lists = N)` above. |
 | `turbovec` | n/a | ✓ - TurboQuant flat (the default, `lists=0`) |
 
 ## Operator classes
@@ -500,8 +500,8 @@ still has to happen somewhere.
   RSS (`Z/src/core/algorithm/diskann/diskann_builder.cc:260–289,734–775`). We
   already have a spill-backed out-of-core IVF build with bounded chunks
   (`src/index/build.rs:862–875`) — keep it rather than importing an in-memory
-  graph build. Our deprecated Vamana kind is **not** a DiskANN equivalent and
-  should not be revived on the strength of this.
+  graph build. Our Vamana kind, removed in v2.18.0, was
+  **not** a DiskANN equivalent.
 
 ## Measured against pg_vectorsearch (prism) — 2026-10-15
 

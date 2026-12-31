@@ -224,7 +224,12 @@ const COLBERT_VERSION: u8 = VERSION;
 pub const KIND_SINGLE: u8 = 0;
 /// ColBERT/multivector token index kind. See [`KIND_SINGLE`].
 pub const KIND_COLBERT: u8 = 1;
-/// Vamana graph index kind (Phase G-2a). See [`KIND_SINGLE`].
+/// A Vamana graph index, built by releases 1.23.0 to 2.17.2 on request.
+///
+/// Its rows are stored like those of a flat index, so everything now treats it
+/// as one and ignores the adjacency chain.  VACUUM of those releases tombstoned
+/// its rows.  The next insert or VACUUM that has something to write makes it an
+/// ordinary flat index (see `relfile::retire_tombstoned`).
 pub const KIND_GRAPH: u8 = 2;
 /// 1-bit sign binary-quantization index kind (`WITH (bit_width = 1)`).
 ///
@@ -659,6 +664,7 @@ impl MetaPageData {
     /// first, then neighbors) starting at `graph_first`. Pass `0` for
     /// both on an empty (0-row) graph build, which leaves this a
     /// no-op (both chain fields stay 0).
+    #[cfg(any(test, feature = "pg_test"))]
     pub fn set_graph_chain(&mut self, offsets_bytes: u64, neighbors_bytes: u64, entry_point: u32) {
         if offsets_bytes == 0 && neighbors_bytes == 0 {
             self.graph_first = 0;
@@ -1553,23 +1559,9 @@ impl MetaPageData {
         }
     }
 
-    /// Returns `true` when this meta page describes a Vamana graph
-    /// index (Phase G-2a, `kind = KIND_GRAPH`, wire version 6). A
-    /// single-vector or ColBERT index returns `false`.
-    ///
-    /// Unlike ColBERT, a graph index DOES support `ORDER BY <=>`
-    /// scans (the whole point is to match HNSW-style ANN latency), so
-    /// `scan.rs` does not reject it here — it dispatches to the graph
-    /// scan path instead.
+    /// True for an index built with the graph option (see [`KIND_GRAPH`]).
     pub fn is_graph(&self) -> bool {
         self.kind == KIND_GRAPH
-    }
-
-    /// Returns `true` when this graph index (`is_graph()`) actually
-    /// has a persisted, non-empty adjacency chain to navigate. `false`
-    /// for a non-graph index or an empty (0-row) graph build.
-    pub fn has_graph(&self) -> bool {
-        self.is_graph() && self.graph_first != 0 && self.n_vectors > 0
     }
 
     /// Returns `true` when this index uses the IVF layout
@@ -2178,7 +2170,6 @@ mod tests {
         let back = MetaPageData::decode(&buf).expect("decode");
         assert_eq!(back.version, 8);
         assert!(back.is_graph());
-        assert!(back.has_graph());
         assert!(!back.is_colbert());
         assert!(!back.has_ivf(), "a graph index is not IVF");
         assert!(!back.is_legacy_v6());

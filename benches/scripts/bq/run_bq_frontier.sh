@@ -27,8 +27,8 @@
 # so this script wraps itself per .pi/skills/long-running-bench/SKILL.md.
 # Poll with benches/scripts/poll-heartbeat.sh "$BQ_LOG".
 #
-# See docs/BQ_RECALL_BENCH.md for the full methodology and what the results
-# do and do not license you to claim.
+# See benches/scripts/README.md for the rules a valid run follows, and
+# docs/ONEBIT_BQ.md for the results and what they do not show.
 set -uo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

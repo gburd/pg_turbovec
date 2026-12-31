@@ -96,14 +96,13 @@ SET search_path = turbovec, public;
 CREATE TABLE docs (
     id   bigint PRIMARY KEY,
     body text,
-    emb  vector(1536)        -- dim must be a multiple of 8; 1..=16000
+    emb  vector              -- no (N); the index needs a multiple of 8 dims
 );
 
 -- One index per (table, column, bit_width) combo. bit_width=4 is
 -- the default and the recall/storage sweet spot for cosine. 2-bit
 -- is denser (2x smaller) but recall@10 drops 5-10 points on
--- typical embedding distributions; 8-bit gives ~1% better recall
--- at 2x the storage of 4-bit.
+-- typical embedding distributions. 4 bits is the most.
 CREATE INDEX docs_emb_idx ON docs USING turbovec
     (emb turbovec.vec_cosine_ops)
     WITH (bit_width = 4);
@@ -187,7 +186,7 @@ to it, that happens from **398 dims** up.
 Out of line, the main heap is tiny (~60 bytes/row) and each vector is a
 TOAST pointer. That matters for kNN because the turbovec index stores only
 quantized codes. For each candidate it returns (`search_k × oversample`,
-widened by `hi_dim_rerank = auto` to `min(dim, 1024)` at dim ≥ 256),
+widened by `hi_dim_rerank = auto` to 512 at the defaults for dim ≥ 256),
 PostgreSQL fetches the row and computes the exact distance from the stored
 vector. With TOAST, every one of those fetches also probes the TOAST index
 and reads the value's chunks (3 at 1024-d).
@@ -200,7 +199,7 @@ and reads the value's chunks (3 at 1024-d).
 |---|---:|---:|
 | main heap / TOAST | 6 MB / 558 MB | 782 MB / 0 |
 | kNN, `search_k = 1024` | 16.5 ms | **11.4 ms** (−4.9 µs per candidate) |
-| kNN at defaults (`search_k = 32`, `hi_dim_rerank = auto` → 1,024 candidates) | 16.5 ms | **11.4 ms** |
+| kNN at the defaults of 2.11.0 (`search_k = 32`, `hi_dim_rerank = auto` → 1,024 candidates; 512 since 2.14.0) | 16.5 ms | **11.4 ms** |
 | kNN, `search_k = 32`, `hi_dim_rerank = off` | 1.23 ms | 1.00 ms |
 | first kNN after restart + dropped OS cache (`search_k = 1024`; includes loading the index) | 2.6 s | 1.4 s |
 | `SELECT count(*), sum(id)` (seq scan, never reads the vector), cold | **38 ms** | **4,312 ms** |
@@ -440,7 +439,7 @@ combination not measured, though the vector sits inline as under `MAIN`).
 
 ## Configuration GUCs
 
-All 24 `turbovec.*` settings, with the defaults and ranges the library
+All 21 `turbovec.*` settings, with the defaults and ranges the library
 registers.  All of them can be set per session, per role, per database, or in
 `postgresql.conf`.
 
@@ -450,7 +449,7 @@ registers.  All of them can be set per session, per role, per database, or in
 | `turbovec.bit_width_default` | int | 4 | 2 to 4 | Bits per dimension for an index created without `bit_width` |
 | `turbovec.build_parallelism` | int | 0 | 0 to 128 | Index build threads; 0 = `max_parallel_maintenance_workers` + 1 |
 | `turbovec.cache_size_mb` | int | 256 | 0 to 65536 | Index cache per backend; 0 = no cache |
-| `turbovec.coarse_graph` | enum | auto | off, auto, on | IVF: find the nearest cells through a graph instead of a linear scan |
+| `turbovec.coarse_graph` | enum | auto | off, auto, on | IVF served out of core: find the nearest cells through a graph instead of a linear scan; auto = from 4096 lists up |
 | `turbovec.filter_exact_max` | int | 1024 | 0 to 10000000 | Filter column: up to this many matches are all ranked exactly |
 | `turbovec.filter_max_matches` | int | 1000000 | 1 to 2147483647 | Filter column: past this many matches the filter runs after the search |
 | `turbovec.hi_dim_rerank` | enum | auto | off, auto, on | Widen the exact rerank; auto = at 256 dimensions and up, and for 1-bit |
@@ -519,7 +518,7 @@ SET turbovec.cache_size_mb = 256;
 -- cold pages are read on demand. This is THE mechanism that lets a
 -- >RAM IVF index be queried at all (pairs with the v1.12.0
 -- out-of-core BUILD). All index data is read through the buffer
--- cache (no relfile mmap; see docs/BUFFER_CACHE_ONLY_DESIGN.md).
+-- cache (no relfile mmap; see docs/ARCHITECTURE.md § 8.1).
 --
 --   * auto (DEFAULT): cell-scoped only when the index codes exceed
 --     0.5 * cache_size_mb -- i.e. the index that actually needs
@@ -550,7 +549,7 @@ SET turbovec.out_of_core = auto;
 -- toggle. Size shared_buffers to hold the hot (compressed) index for
 -- best cold-fill latency -- pg_turbovec's 7-15x compression is what
 -- makes "the index fits shared_buffers" achievable where fp32 HNSW
--- could not. See docs/BUFFER_CACHE_ONLY_DESIGN.md.
+-- could not. See docs/ARCHITECTURE.md § 8.1.
 
 -- Normalise embeddings on insert. Useful if your embedding
 -- producer doesn't normalise; lets you use cosine distance
@@ -746,9 +745,10 @@ The pgrx test cluster default is 128 MiB; production should run with
   N)`) + `turbovec.out_of_core` so only the probed cells' pages are
   read — the resident set is then O(probes/lists) of the index, not
   the whole thing.
-- Warm queries never touch the buffer manager (the prepared index is
-  cached per-backend); `shared_buffers` sizing only affects cold
-  cache-fill latency. Lower `shared_buffers` will not corrupt
+- Once a backend has cached the index, a query reads only the meta page
+  and the heap rows it rechecks through `shared_buffers`, plus the probed
+  cells when it is served out of core; otherwise `shared_buffers` sizing
+  only affects cold cache-fill latency. Lower `shared_buffers` will not corrupt
   anything; it'll just make cold-fill p50 noisier as buffer-manager
   evictions force refills.
 
@@ -864,24 +864,24 @@ or index-AM change). Full guide with worked CTEs:
 IVF path and has been out-of-core end-to-end since v1.13.0.
 
 **The trade in one paragraph.** IVF prunes the scan to the nearest
-`turbovec.probes` cells, so it trades a *bounded* recall ceiling for a smaller
+`turbovec.probes` cells, so it trades recall for a smaller
 scan. That helps when your scan is the bottleneck and hurts when it is not.
-Measured guidance (`docs/BQ_RECALL_BENCH.md` § 0.6e, § 0.6g):
+Measured guidance ([`ONEBIT_BQ.md`](ONEBIT_BQ.md#measured-results)):
 
 | your situation | recommendation |
 |---|---|
 | `bit_width = 1`, n ≳ 1M, target ≲ R@10 0.95 | **use `lists = N`** — measured 38–47 % faster |
-| `bit_width = 1`, target ≳ R@10 0.98 | **flat** — IVF cannot reach it at any `probes` |
-| `bit_width ≥ 2`, up to ~1M | **flat** — the scan is already cheap. Measured for both 2-bit *and* 4-bit at 1M: 4-bit flat is 6.08 ms at R@10 = **1.000** (window 32), while IVF cannot reach R@10 ≥ 0.98 at any `probes` and is 62 % slower where it does reach. |
-| n well below ~1M | **flat** — measured to win at every target at 250k |
+| `bit_width = 1`, target ≳ R@10 0.98 | **flat** — IVF needs so many `probes` that it gains little or loses |
+| `bit_width ≥ 2`, up to ~1M | **flat** — the scan is already cheap. Measured for both 2-bit *and* 4-bit at 1M: 4-bit flat is 6.08 ms at R@10 = **1.000** (window 32), while IVF took 16 ms for 0.936 to 0.959, and 174 ms for 0.990 in a later run. |
+| n well below ~1M | **flat** — at 250k, 1-bit IVF saved 10 to 12 % up to R@10 0.95 and lost above; 4-bit was not timed |
 
 **Two costs to weigh before enabling it on a production index:**
 
 1. **IVF caps recall, and widening the rerank window does not fix it.** The
-   ceiling is per-probe-count: 0.986 at `probes = 128`, with R@10 ≥ 0.99
-   unreachable at any setting in the measured runs. The true neighbours are
-   simply not in the probed cells, so no amount of exact re-ranking recovers
-   them. Check this against *your* recall requirement first.
+   ceiling is per-probe-count: 0.986 at `probes = 128` for 1-bit and 2-bit at
+   1M. The true neighbours are simply not in the probed cells, so no amount of
+   exact re-ranking recovers them. Only more probes do, and they cost the time
+   IVF saves. Check this against *your* recall requirement first.
 2. **Build memory.** See the next section — bound `maintenance_work_mem`
    explicitly or a high-dim, many-list build can get the backend OOM-killed.
 
@@ -896,7 +896,7 @@ became gated), so cross-scale deltas there are suggestive rather than measured.
 -- 1. Baseline: what does your CURRENT index give you, at YOUR target?
 --    Use a held-out query set -- rows NOT in the index -- or you will
 --    measure a 1/k floor instead of recall.
-	iming on
+\timing on
 SELECT id FROM docs
  ORDER BY emb OPERATOR(turbovec.<=>) $1 LIMIT 10;   -- repeat, take the median
 
@@ -1047,36 +1047,48 @@ surfaced the real (scan-fatal) error in 2 s.
 
 ## Replication and standbys
 
-`pg_turbovec` indexes are crash-safe and replicate cleanly:
+### WAL and crash safety
 
-- `ambuild`, `aminsert` and `ambulkdelete` are all WAL-logged with
-  core record types.  [`DEPLOYING_ON_MANAGED_POSTGRES.md`](DEPLOYING_ON_MANAGED_POSTGRES.md)
-  has the details, and what differs for a scan on a standby.
-- **All index data is read through PostgreSQL's buffer manager**
-  (`ReadBufferExtended`) — no direct relfile `mmap`/`pread`. This is
-  the correct posture for hot standbys, managed/sandboxed Postgres,
-  and any environment that restricts direct file access; the buffer
-  manager is the single source of truth for page reads.
-- The per-backend cache (`turbovec.cache_size_mb`) is process-local,
-  so primary and standby backends maintain independent caches; no
-  shared-memory invalidation hazards.
-- Logical replication: `pg_turbovec` indexes are not replicated by
-  logical replication (PG doesn't replicate index DDL via logical
-  protocol). The subscriber's table will exist without the index;
-  re-create the index on the subscriber via `CREATE INDEX` once the
-  initial data sync finishes.
+Every change to an index is WAL-logged with core record types, so replay needs
+no extension code.  The main fork is written only through `GenericXLog`.  The
+one other call is `log_newpage_buffer`, for the single init-fork page of an
+`UNLOGGED` index, because generic WAL writes no record for an unlogged
+relation.  It emits the full-page image that the built-in index types emit for
+their unlogged indexes.  `scripts/drift-check.sh` (§ 11a) fails on any other
+WAL or storage call.
+
+### Queries on a standby
+
+- An index scan, `turbovec.knn()`, and `turbovec.colbert_search()` work on a
+  standby and give the primary's answers.  `turbovec.refresh_partition_summary()`
+  writes a table, so run it on the primary; the table replicates.
+- The library must be installed on the standby too, in the same version, and
+  preloaded there for the settings to exist.
+- Each backend has its own cache, on the standby as on the primary.  A replayed
+  change to the index makes the next query load it again.
+- When a VACUUM keeps moving rows while a query loads the index, the query may
+  briefly hold up WAL replay to get a consistent read.
+- VACUUM never shortens the index file, so its replay takes no lock on the
+  index that would block queries.
+- Before 2.17.2 a standby query could fail with "corrupt relfile", or crash its
+  session on a 1-bit index, while the primary wrote to the index.
+
+Logical replication does not copy indexes.  Create the index on the subscriber
+once the initial copy of the table has finished.
 
 Standby smoke test:
 
 ```sql
 -- On primary:
 CREATE EXTENSION pg_turbovec;
-CREATE TABLE t (id bigint PRIMARY KEY, emb vector(8));
+CREATE TABLE t (id bigint PRIMARY KEY, emb turbovec.vector);
 INSERT INTO t VALUES (1, '[1,0,0,0,0,0,0,0]'), (2, '[0,1,0,0,0,0,0,0]');
 CREATE INDEX t_idx ON t USING turbovec (emb turbovec.vec_cosine_ops);
 
 -- On standby (after replay catches up):
-SELECT id FROM t ORDER BY emb <=> '[1,0,0,0,0,0,0,0]'::turbovec.vector LIMIT 1;
+SET enable_seqscan = off;   -- or the planner skips the index of so small a table
+SELECT id FROM t
+ ORDER BY emb OPERATOR(turbovec.<=>) '[1,0,0,0,0,0,0,0]'::turbovec.vector LIMIT 1;
 -- expect: 1
 ```
 
@@ -1348,8 +1360,7 @@ upgrade. Treat as you would for any PG cluster.
 - Confirm embeddings are normalised (`l2_normalize`) if using cosine
   distance. The TurboQuant kernel assumes unit-norm input for cosine.
 - Confirm `bit_width` is appropriate for your distribution. 4-bit is
-  the default; 8-bit gives 1-2 percentage points better recall at 2×
-  the storage cost.
+  the default and the most; fewer bits lose recall.
 
 ### Build OOMs at scale
 

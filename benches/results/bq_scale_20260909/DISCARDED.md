@@ -107,7 +107,7 @@ and it is a `meh` property (no AVX2), not a turbovec one.
 cannot answer it. Answering it needs a *real* 1 M-row corpus — e.g. the
 1 M × 1024-d Cohere-wiki table already on `arnold` — with the harness's
 per-row-cast trap avoided (materialise a native `turbovec.vector` column
-first; see `docs/BQ_RECALL_BENCH.md` § 0.6).
+first; see `benches/scripts/README.md`).
 
 ## Lesson for future synthetic corpora
 

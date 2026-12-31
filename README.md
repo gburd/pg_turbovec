@@ -107,9 +107,9 @@ et al., Meta FAIR, [arXiv 2611.09501](https://arxiv.org/abs/2611.09501)), a
 mini-batch exponential-moving-average k-means. It trains about 5x faster
 than the previous Lloyd and, measured on SIFT1M, lands slightly higher IVF
 recall@10 at matched probes (k=256: 0.959 vs 0.936; k=1024: 0.987 vs
-0.976). It is the default; `SET turbovec.ivf_use_emeans = off` falls back to
-classic Lloyd, and `turbovec.ivf_emeans_epochs` (default 4) tunes the epoch
-budget. The choice only affects a new build's trained centroids, never the
+0.976). `SET turbovec.ivf_use_emeans = off` falls back to
+classic Lloyd, and `turbovec.ivf_emeans_epochs` tunes the epoch
+budget ([settings](docs/PRODUCTION.md#configuration-gucs)). The choice only affects a new build's trained centroids, never the
 on-disk format or the scan path, so existing indexes are unaffected and a
 REINDEX is optional (it just gets the newer centroids).
 
@@ -191,7 +191,7 @@ per-query data, and configs:
   vectors and want ANN speed, prism's RaBitQ + posting-list design is the
   stronger engine today.**
 - **Throughput (96 clients): prism delivers 15–100× the QPS** because it uses
-  one core per query; pg_turbovec's multi-thread-per-query scan trades
+  one core per query; pg_turbovec v2.13.0 used several, which trades
   aggregate throughput for single-client latency. For throughput, set
   `turbovec.scan_parallelism = 1`.
 - **Where pg_turbovec holds up:** sub-~1M corpora where its flat index is
@@ -204,7 +204,7 @@ per-query data, and configs:
 > Timescale is invited to review the prism configs before any wider claim).
 > pg_vectorsearch is **v0.1.0 alpha** — its numbers will change. x86 numbers
 > are AVX-512 VBMI/VNNI; **AVX2-only hosts were not measured**. Warm =
-> RAM-resident. pg_turbovec's default scan uses up to `min(cores,4)`
+> RAM-resident. pg_turbovec v2.13.0 used up to `min(cores,4)`
 > threads/query, prism uses 1 — every latency in the full report carries
 > CPU-ms/query and QPS/core. A pg_turbovec IVF index degrades to a flat scan
 > once inserts exceed `ivf_max_delta_pct` (observable via
@@ -225,34 +225,34 @@ per-query data, and configs:
 `lists` is the IVF coarse-cell count (`nlist`). **The default is `0`, which
 means a flat quantized scan, not guaranteed exact top-k.** We keep it at `0`
 deliberately: on our own
-measurements, enabling IVF at the default `bit_width = 4` makes things
+measurements, enabling IVF at `bit_width = 4` makes things
 *worse* up to at least 1 M rows.
 
 ### First: do you want IVF at all?
 
-At 1 M × 1024-d with the default `bit_width = 4`
-([`docs/BQ_RECALL_BENCH.md`](docs/BQ_RECALL_BENCH.md) § 0.6g):
+At 1 M × 1024-d with `bit_width = 4`
+([`docs/ONEBIT_BQ.md`](docs/ONEBIT_BQ.md#ivf-at-2-and-4-bits)):
 
 | config | latency | recall@10 |
 |---|---:|---:|
 | **flat** (`lists = 0`, the default) | **6.08 ms** | **1.000** |
-| `lists = 1024` (≈ √n) | 16.04 ms (62 % slower) | **capped at 0.959** |
+| `lists = 1024` (≈ √n), `probes = 64` | 16.04 ms | 0.936 |
+| `lists = 1024` (≈ √n), `probes = 128` | 16.13 ms | 0.959 |
 
-That recall cap is the important half: at `probes = 128`, widening the rerank
-window from 32 to 2000 left recall at **exactly 0.959** across all eight
-windows. It is a per-probe ceiling, it is CPU-independent, and **no amount of
-tuning removes it.** So IVF is not a free "make it faster" switch — it trades
-a recall ceiling for a smaller scan.
+At `probes = 128`, widening the rerank window from 32 to 2000 left recall at
+**exactly 0.959**: the missing neighbours are in cells the scan did not read.
+Only more probes recover them, and each one gives back some of the time IVF
+saves.  A later run reached 0.990 with 256 probes, much slower than flat.
 
 Our measured decision rule:
 
 | your situation | use |
 |---|---|
-| `bit_width ≥ 2` (incl. the default 4), n ≲ 1 M | **`lists = 0`** (flat) — faster *and* exact |
+| `bit_width ≥ 2`, n ≲ 1 M | **`lists = 0`** (flat) — faster *and* exact |
 | `bit_width = 1`, n ≳ 1 M, target recall ≲ 0.95 | **`lists ≈ √n`** — measured 38–47 % faster |
-| `bit_width = 1`, target recall ≳ 0.98 | **`lists = 0`** — IVF cannot reach it |
-| index larger than RAM | **`lists ≈ √n`** — IVF is the only out-of-core query path |
-| n ≫ 1 M with `bit_width ≥ 2` | **measure it** — we have no data above 1 M here |
+| `bit_width = 1`, target recall ≳ 0.98 | **`lists = 0`** — IVF needs so many probes that it gains little or loses |
+| index larger than RAM | **`lists ≈ √n`** with `bit_width ≥ 2` — IVF is the only out-of-core query path |
+| n ≫ 1 M with `bit_width ≥ 2` | **measure it** — at 10 M, 4-bit IVF beat flat only below recall 0.95 on x86, and never on Graviton4 |
 
 ### Second: if you do want it, pick `lists ≈ √n`
 
@@ -276,12 +276,12 @@ go *under* `√n`.
 the knob to sweep:
 
 ```sql
-SET turbovec.probes = 16;          -- cells scanned per query (default 16)
+SET turbovec.probes = 16;          -- cells scanned per query
 SET turbovec.oversample = 2.0;     -- widen the exact-rerank window
 ```
 
-Recall rises with `probes` and saturates at the per-probe ceiling described
-above. Sweep `probes` (8, 16, 32, 64, …) against **your own** ground truth and
+Recall rises with `probes`, up to a full scan at `probes = lists`. Sweep
+`probes` (8, 16, 32, 64, …) against **your own** ground truth and
 stop at the first value that meets your recall target; everything beyond that
 is latency you are paying for nothing.
 
@@ -368,7 +368,7 @@ direct 1 M-row measurement on the same corpus.
 |---|---:|---:|
 | FP32 (raw `vector`) | 6 144 | 1.00 (ground truth) |
 | FP16 (`halfvec`) | 3 072 | ≈ 1.00 |
-| TurboQuant 4-bit (`turbovec` index, default) | 780 (measured payload / 1 M rows) | **1.000 (search_k = 100)** |
+| TurboQuant 4-bit (`turbovec` index) | 780 (measured payload / 1 M rows) | **1.000 (search_k = 100)** |
 | TurboQuant 2-bit (`turbovec` index) | 396 (measured payload / 1 M rows) | **1.000 (search_k = 100)** |
 | 1-bit + Hamming HNSW (pgvector `bit_hamming_ops`) | 192 | ≈ 0.65-0.75 (literature) |
 
@@ -443,7 +443,7 @@ unless measurements justify IVF. See the storage/recall trade-offs below.
 | Workload | Recommended | Storage / 1536-dim (measured) | R@10 (1 M dbpedia) |
 |---|---|---:|---:|
 | Want pgvector-equivalent recall, halve storage | `halfvec` (no quantization) | 3 072 B | ≈ 1.0 |
-| RAG / semantic search, R@10 ≥ 0.95 acceptable | **`bit_width = 4` (default)** | 780 B | 1.000 |
+| RAG / semantic search, R@10 ≥ 0.95 acceptable | **`bit_width = 4`** | 780 B | 1.000 |
 | Memory pressure dominates, R@10 ≥ 0.85 acceptable | `bit_width = 2` | 396 B | 1.000 |
 | Replacing `binary_quantize() + bit_hamming_ops` | `bit_width = 2` (strictly better) | 396 B | 1.000 (vs 0.65-0.75) |
 | Absolute minimum storage, latency has slack | `bit_width = 1` (sign BQ, opt-in) | 192 B | 0.967 @ w=256 (measured, 1024-d) |
@@ -457,7 +457,7 @@ and deliberately **opt-in, never a default**: it is lossy enough that
 dimension. A corpus whose vectors all share one sign pattern even after
 centering is rejected at build rather than silently returning arbitrary rows.
 **Measured** on 250k x 1024-d Cohere-wiki (AVX2 host, 100 held-out queries,
-exact ground truth): storage is **3.98x smaller** than 4-bit and **2.02x**
+exact ground truth): storage is **3.98x smaller** than 4-bit and **1.97x**
 smaller than 2-bit, but at matched recall it costs **2.7-6.1x the latency**
 and needs a **25x wider** exact-rerank window than 2-bit to clear
 R@10 >= 0.99 (window 800 vs 32). Use it where storage is the binding
@@ -465,28 +465,25 @@ constraint and latency has slack -- never as a default.
 
 **1-bit is a HIGH-DIMENSION technique.** A dim sweep (256/512/1024-d, same
 corpus) shows the penalty collapsing as dimension rises: the rerank window it
-needs versus 2-bit for R@10 >= 0.95 goes **125x (256-d) -> 25x (512-d) -> 8x
+needs versus 2-bit for R@10 >= 0.95 goes **40x (256-d) -> 25x (512-d) -> 8x
 (1024-d)**, and its storage edge improves too (1.90x -> 1.97x vs 2-bit). At
 256-d it needs to rerank 6.4% of the corpus to reach R@10 >= 0.99, which makes
 it **effectively unusable at 256-d and below**. Prefer it at 768-d and up.
 
-The **storage, recall and latency ratios** are all confirmed: the original
-timings were taken on a host that could not reach the harness's load gate, so
-the sweep was re-run after that was fixed. Recall reproduced exactly, the
-contended p50s proved uniformly 14-16% pessimistic, and **the ratios held to
-two decimal places** (2.70 -> 2.75x and 6.13 -> 6.09x). Absolute milliseconds
-quoted below are therefore ~15% conservative. Full curve, the resolution, and
-the pre-registered predictions:
-[`docs/BQ_RECALL_BENCH.md`](docs/BQ_RECALL_BENCH.md) § 0. It composes
+A repeat of the sweep on a quieter host gave the same recall and nearly the same
+ratios (2.75x and 6.09x instead of 2.70x and 6.13x).  In these runs 2-bit and
+4-bit scans used several cores and 1-bit scans one; 2.14.0 changed that, and the
+ratios have not been measured again.  All results, and what
+they do not show: [`docs/ONEBIT_BQ.md`](docs/ONEBIT_BQ.md). It composes
 with `lists = N` (IVF): `WITH (lists = N, bit_width = 1)` stores the sign
 codes cell-contiguous and probes only `turbovec.probes` cells, combining
 the storage win with the scan win.
 
 **When IVF actually pays for 1-bit** (measured on a real 1M x 1024-d Cohere
 corpus, AVX-512): at **1M rows** IVF beats flat by **47% at R@10 >= 0.90** and
-**38% at R@10 >= 0.95** -- but it CANNOT reach R@10 >= 0.99 at all, because
-cell-restricted search caps recall per probe count (0.986 max at probes=128).
-At 250k rows flat wins at every target. And for `bit_width >= 2` flat wins
+**38% at R@10 >= 0.95**.  Above that it needs so many probes that the gain is
+gone: 128 probes reached 0.986 at most.  At 250k rows IVF saved only 10-12% at
+those two targets and lost at 0.98. And for `bit_width >= 2` flat wins
 everywhere up to 1M, because 2-bit only needs a 32-wide rerank window so its
 full scan is already cheap. So: **1-bit + n >= ~1M + target <= ~0.95 -> use
 lists = N; otherwise flat.**
@@ -495,7 +492,7 @@ lists = N; otherwise flat.**
 > supported. `WITH (lists = N)` composes with **every** `bit_width` and always
 > has -- 4-bit IVF is the original IVF path, out-of-core end-to-end since
 > v1.13.0. If you are on 4-bit and want IVF, nothing is blocking you;
-> see [`docs/BQ_RECALL_BENCH.md`](docs/BQ_RECALL_BENCH.md) 0.6g for what to
+> see [`docs/ONEBIT_BQ.md`](docs/ONEBIT_BQ.md#ivf-at-2-and-4-bits) for what to
 > expect and what has actually been measured. Note an `INSERT` into an existing
 IVF+BQ index appends rather than placing the row in its cell, which
 degrades that index to a flat Hamming scan until the next `REINDEX` —
@@ -757,7 +754,7 @@ Reloptions:
 
 | Option      | Default        | Range  | Notes |
 |-------------|----------------|--------|-------|
-| `bit_width` | `turbovec.bit_width_default` (4) | 1, 2, 3, 4 | Lower = smaller index, lower recall. `2/3/4` = TurboQuant. `1` = centered sign binary quantization with full-precision reranking (shipped in v2.6.0; see [1-bit search](#1-bit-search-with-full-precision-reranking)). |
+| `bit_width` | [`turbovec.bit_width_default`](docs/PRODUCTION.md#configuration-gucs) | 1, 2, 3, 4 | Lower = smaller index, lower recall. `2/3/4` = TurboQuant. `1` = centered sign binary quantization with full-precision reranking (shipped in v2.6.0; see [1-bit search](#1-bit-search-with-full-precision-reranking)). |
 
 ### Index AM lifecycle
 
@@ -837,14 +834,12 @@ lets you pass an allowlist for hybrid retrieval).
 >
 > Out-of-core (>RAM) serving for IVF indexes doesn't need
 > `shared_buffers` to hold the whole index either — `turbovec.
-> out_of_core` (default `auto`) keeps the per-backend resident set at
+> out_of_core` keeps the per-backend resident set at
 > O(probes·cell_size) by gathering only the probed cells' pages
 > through the buffer manager.
 >
-> Architecture: [`docs/ARCHITECTURE.md` § 8.1 "Index AM ·
-> buffer-cache-only reads"](docs/ARCHITECTURE.md#81-index-am--buffer-cache-only-reads).
-> Design rationale for the (now-shipped) buffer-cache-only read path:
-> [`docs/BUFFER_CACHE_ONLY_DESIGN.md`](docs/BUFFER_CACHE_ONLY_DESIGN.md).
+> The reasons, and what must stay true:
+> [`docs/ARCHITECTURE.md` § 8.1](docs/ARCHITECTURE.md#81-all-index-reads-go-through-the-buffer-manager).
 > Historical mmap-era benchmarks (v1.5.0–v1.18.x, since removed):
 > [`docs/RECALL.md § 2.5–2.6`](docs/RECALL.md).
 
@@ -1016,6 +1011,8 @@ The `real[]` (or `text`) bridge is the supported interop path.
   search guide**: partial index vs in-kernel allowlist `knn()` vs
   iterative scan, a decision matrix, and the measured allowlist
   selectivity crossover.
+- [`docs/ONEBIT_BQ.md`](docs/ONEBIT_BQ.md) - 1-bit indexes: when to use
+  them, how they work, and measured size, recall, and latency.
 - [`docs/HYBRID_SEARCH.md`](docs/HYBRID_SEARCH.md) - **multivector &
   hybrid breadth guide**: ColBERT MaxSim re-rank (`max_sim`),
   dense+sparse reciprocal rank fusion (`rrf_score` + CTE recipe), and
@@ -1032,8 +1029,8 @@ The `real[]` (or `text`) bridge is the supported interop path.
   past PostgreSQL's single-table ceiling to billions of vectors via
   hash-partitioning + per-partition indexes + native `Merge Append`.
 - [`docs/DEPLOYING_ON_MANAGED_POSTGRES.md`](docs/DEPLOYING_ON_MANAGED_POSTGRES.md)
-  - durability/replication, restricted-superuser compatibility, read
-  replicas, cancellation, and the memory / insert-cost model for
+  - what a platform needs to know about durability, restricted-superuser
+  compatibility, cancellation, and the memory / insert-cost model for
   managed or hosted PostgreSQL.
 - [`docs/PG_VERSION_SUPPORT.md`](docs/PG_VERSION_SUPPORT.md) - the
   per-major support matrix (PG 13-19).
@@ -1056,10 +1053,10 @@ The `real[]` (or `text`) bridge is the supported interop path.
 updates?**
 
 The index scan hands the executor its first `turbovec.search_k` candidates
-(32 by default, widened at high dimensions), and the executor drops every
+(more at high dimensions), and the executor drops every
 candidate whose row the query's snapshot cannot see: rows deleted or updated
 but not yet vacuumed, other transactions' uncommitted inserts, and rolled-back
-inserts not yet vacuumed.  With `turbovec.iterative_scan = off` (the default)
+inserts not yet vacuumed.  With `turbovec.iterative_scan = off`
 nothing replaces them, so a `LIMIT 10` can return fewer than 10 rows when many
 of the nearest index entries are invisible.  On 5,000 rows with the 30 nearest
 deleted and no VACUUM, a top-10 returned 2 rows; with 55 deleted, 0; after
@@ -1068,8 +1065,8 @@ VACUUM, 10.  pgvector's HNSW and IVFFlat indexes behave the same way.
 To get the full `LIMIT`:
 
 - `SET turbovec.iterative_scan = relaxed_order;` refills from the index until
-  the `LIMIT` is met (bounded by `turbovec.max_scan_tuples`).  It is off by
-  default because it costs latency on every query (`docs/PRODUCTION.md`).
+  the `LIMIT` is met (bounded by `turbovec.max_scan_tuples`).  It
+  costs latency on every query ([settings](docs/PRODUCTION.md#configuration-gucs)).
 - Raise `turbovec.search_k` above the number of invisible near neighbours you
   expect.
 - Let VACUUM (autovacuum) run: it removes dead entries from the index.

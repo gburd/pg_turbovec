@@ -8,30 +8,22 @@ restricted-superuser role model). It is vendor-neutral: it describes the
 
 ## Durability and replication
 
-- **All index state is WAL-logged with core record types**, so a server needs no
-  extension code to replay it. The main fork is written only through
-  `GenericXLog`. There is one other call: `log_newpage_buffer`, for the single
-  init-fork page of an `UNLOGGED` index, because generic WAL writes no record
-  for an unlogged relation. It emits the same full-page image (`XLOG_FPI`) that
-  the built-in index AMs emit for their unlogged indexes. The extension calls no
-  `XLogInsert`, `smgrwrite`, `smgrextend`, `PageSetLSN`, or
-  `FlushRelationBuffers`. `scripts/drift-check.sh` (§ 11a) fails on any of these
-  outside that one line.
-- Index state therefore **replicates to physical standbys** like any other
-  relation, and standby queries return the same results as the primary. Before
-  v2.17.2 a standby query could fail with "corrupt relfile", or crash its
-  session on a 1-bit index, while the primary wrote to the index. When a
-  VACUUM keeps moving rows during a load, a standby query may briefly hold up
-  WAL replay to get a consistent read.
-- **No extension-managed files outside the relation.** All index data lives in
-  the index relfile (main fork) and is read through PostgreSQL's shared-buffer
-  cache; there is no side-table, no `mmap`, and no on-disk state the platform's
-  backup/restore/replication does not already cover.
+[`PRODUCTION.md`](PRODUCTION.md#replication-and-standbys) describes WAL, crash
+safety, and queries on a standby.  What matters to a platform:
+
+- WAL replay needs no extension code, so storage nodes and standbys can replay
+  it without the library.  Only a server that runs queries needs the library.
+- All index data is in the index's own relation and is read through shared
+  buffers, so the platform's backup, restore, and replication cover it.  A build
+  also uses PostgreSQL's temporary files.
+- `turbovec.partition_summary` is an ordinary table that belongs to the
+  extension.  `pg_dump` does not include its rows: after restoring a dump, call
+  `turbovec.refresh_partition_summary()` again if you use it.
 
 ## Restricted-superuser compatibility
 
-- **No function requires superuser.** The SQL surface is read-only from the
-  catalog's point of view: the only index-write paths are the AM callbacks
+- **No function requires superuser.** Only `turbovec.refresh_partition_summary()`
+  writes, to its own table. Indexes are written only by the AM callbacks
   (`ambuild` / `aminsert` / `ambulkdelete`), which core never invokes on a read
   replica. The read functions (`turbovec.knn()`, `turbovec.colbert_search()`,
   etc.) enforce table ACLs through SPI.
@@ -42,14 +34,6 @@ restricted-superuser role model). It is vendor-neutral: it describes the
   platform parameter group with no privilege gymnastics.
 - The extension installs into its own schema (`turbovec`) and is **not
   relocatable**.
-
-## Read replicas
-
-- Read paths work on replicas: the read functions and the index scan are
-  read-only.
-- **Disk space comes back with `REINDEX`, not with VACUUM.** VACUUM frees pages
-  inside the index file for later inserts, but never shortens the file, so it
-  takes no lock that would block queries on a replica.
 
 ## Cancellation and timeouts
 
@@ -75,14 +59,15 @@ restricted-superuser role model). It is vendor-neutral: it describes the
 - **A write transaction materializes an in-memory copy of the index.** Peak
   backend memory scales with index size for a transaction that mutates the
   index.
-- **`aminsert` is O(n) per transaction, not O(1) per row** (a
-  whole-relfile-rewrite at transaction commit). Many small autocommitted
+- **`aminsert` is O(n) per transaction, not O(1) per row**: the commit goes
+  through the whole index and writes the pages that changed. For 1-bit and
+  ColBERT indexes it is O(n) per row. Many small autocommitted
   inserts into a large existing index are slow by design.
 - **Recommended ingestion pattern:** bulk-load, then `REINDEX` (or build the
   index after loading), rather than trickle-inserting into a large existing
   index.
-- `turbovec.cache_size_mb = 0` disables the per-backend cache (lower memory,
-  higher per-query latency on a cold connection).
+- `turbovec.cache_size_mb = 0` disables the per-backend cache: less memory
+  between queries, but every query loads the index again.
 
 ## Build cost and parallelism
 

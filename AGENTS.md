@@ -186,8 +186,8 @@ carry a tombstone bitmap**: VACUUM moves its rows without looking for one.
 **Which to recommend:** flat below ~1M vectors, `WITH (lists = N)` at scale.
 It is IVF, not the graph, that beats flat's O(n) wall. For 1-bit: only when
 storage is the binding constraint and latency has slack (measured 3.98×
-smaller than 4-bit but 2.7–6.1× slower at matched recall, and at 250k flat BQ
-dominates IVF+BQ).
+smaller than 4-bit but 2.7–6.1× slower than 2-bit at matched recall; at 250k
+IVF+BQ saved only 10–12 % up to R@10 0.95 and lost above).
 
 **turbovec 1.1 staged ("planes") search (v2.11.0).** On aarch64 dotprod and x86
 AVX-512 VBMI+VNNI, an index of >= 32,768 rows keeps its in-memory cache as bit
@@ -563,8 +563,8 @@ format unchanged from X.Y.Z; no REINDEX needed." preamble.
   § "Gaps found against zvec"
 - CI: `docs/CI.md`, `.github/workflows/`, `.forgejo/workflows/`
 - Bench results archive: `benches/results/`
-- BQ (1-bit) design + measured frontier: `docs/ONEBIT_BQ.md`,
-  `docs/BQ_RECALL_BENCH.md` (§ 0 = results, § 0.5 = what they do NOT license)
+- BQ (1-bit) design, measured results, and what they do not show:
+  `docs/ONEBIT_BQ.md`; rules for a valid run: `benches/scripts/README.md`
 - Upstream bug reports we filed: `docs/upstream/`
 - Drift checker: `scripts/drift-check.sh`, `.pi/skills/drift-check/SKILL.md`
 - Heartbeat protocol: `.pi/skills/long-running-bench/SKILL.md`

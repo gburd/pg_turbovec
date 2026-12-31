@@ -34,7 +34,7 @@ Three in sequence, each of which produced a confidently wrong result:
 | **Z5 delta** (same 1000 inserts) | **4.20 ms** |
 
 Index: 139 MB. Build: 43.8 s. Corpus resolvability probe (mandatory per
-`docs/BQ_RECALL_BENCH` § 0.6d): nn1→nn100 spread ≈ 3×10⁵ %, far above the
+`benches/scripts/README.md`): nn1→nn100 spread ≈ 3×10⁵ %, far above the
 tens-of-percent floor. `degraded` / `scan_fraction` / `est_slowdown`
 reported exactly as designed (true/1/64 vs false/0.015625/1).
 
@@ -50,7 +50,7 @@ Z5 captures roughly that available gap (4.20 vs 4.39 ms, ~4 %) and nothing
 more, because there is nothing more to capture here.
 
 **This is consistent with our own published numbers, which I should have
-consulted before modelling:** `docs/BQ_RECALL_BENCH` § 0.6e has 1M bw4
+consulted before modelling:** `docs/ONEBIT_BQ.md` has 1M bw4
 **flat at 6.08 ms beating IVF at 16.04 ms** — v2.8.3 concluded "flat wins at
 every target" for 4-bit at 1M. A regime where a full scan costs 6 ms is by
 definition a regime where eliminating 98 % of it cannot win much.
@@ -100,7 +100,7 @@ index is RAM-resident and per-query fixed costs are the same order as the
 SIMD sweep. You cannot save 64× of something that is only 1.6× of the total.
 
 This agrees with our own published result that I should have consulted
-first: `docs/BQ_RECALL_BENCH` § 0.6e measured 1M bw4 **flat at 6.08 ms
+first: `docs/ONEBIT_BQ.md` measured 1M bw4 **flat at 6.08 ms
 beating IVF at 16.04 ms**, and v2.8.3 concluded "flat wins at every target"
 for 4-bit at 1M.
 

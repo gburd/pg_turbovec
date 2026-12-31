@@ -190,7 +190,7 @@ few enough that block-skipping prunes most docs.
 
 **Corpus — a REAL SPLADE corpus is required, and none is referenced in-repo.**
 No SPLADE/learned-sparse corpus exists anywhere in `benches/` or the docs.
-`docs/BQ_RECALL_BENCH.md:447–451` establishes the hard rule: a synthetic
+`benches/scripts/README.md` (`bq/`) establishes the hard rule: a synthetic
 corpus must pass a **resolvability probe** (nn1→nn100 spread ≈ 37–268% on real
 data; a synthetic 1M attempt was *discarded* at 6.6–10.4% spread as
 statistically unrankable). For sparse:
@@ -202,7 +202,7 @@ statistically unrankable). For sparse:
 - **Since recall of exact FLAT is trivially 1.0**, the resolvability rule
   matters less for FLAT correctness and more for making any *WAND* recall
   comparison meaningful. The smallest realistic rankable synthetic that would
-  satisfy `BQ_RECALL_BENCH`'s probe: **~100k docs, vocab ~30k, per-doc nnz
+  satisfy that probe: **~100k docs, vocab ~30k, per-doc nnz
   ~150 drawn from a Zipfian term distribution** (so common terms create the
   long posting lists WAND must skip and the resolvability spread mimics real
   SPLADE) — but this is only for a WAND-vs-FLAT *latency/skip-efficiency*
@@ -225,4 +225,4 @@ for WAND still prefer `arnold` for realistic single-thread throughput.
 - KIND_BQ scan/insert dispatch precedent: `src/index/scan.rs:1021`, `src/index/insert.rs:390`.
 - Parity gap origin: `docs/PARITY_GAPS.md:345–352`, Phase Z2 `:558–561`.
 - Current supported sparse path (seqscan): `docs/HYBRID_SEARCH.md:279`.
-- Resolvability rule for synthetic corpora: `docs/BQ_RECALL_BENCH.md:447–451`.
+- Resolvability rule for synthetic corpora: `benches/scripts/README.md` (`bq/`).

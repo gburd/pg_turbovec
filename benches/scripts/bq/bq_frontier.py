@@ -6,7 +6,7 @@ per configuration: R@k vs exact ground truth, index storage
 (`pg_relation_size`), bytes/vector, build wall-clock, and -- ONLY on an AVX2+
 host -- warm p50/p95/p99 + single-connection QPS.
 
-Methodology contract (see docs/BQ_RECALL_BENCH.md):
+Methodology contract (see benches/scripts/README.md):
 
   * LATENCY IS GATED ON AVX2. Per AGENTS.md, turbovec takes a ~1000x slower
     SCALAR fallback on a pre-AVX2 CPU (`meh`), so a "warm p50" from such a
@@ -37,7 +37,7 @@ set table, and psycopg (v3). No numpy / h5py / BLAS: ground truth is computed
 in-DB by exact seqscan with the SAME operator the index serves, so the metric
 can never drift from the index's metric (the GRAPH_EF_BENCH L2-vs-cosine trap).
 
-Usage (see docs/BQ_RECALL_BENCH.md for the full runbook):
+Usage (run_bq_frontier.sh wraps these steps):
 
   bq_frontier.py --dsn "$DSN" --table docs --vec-expr embt --dim 1536 \\
       --query-table bq_query_set --query-provenance held_out \\
@@ -802,7 +802,7 @@ def run(args):
             "dim/8 B/vec vs 2-bit's dim/4 + 4 B, so an equal byte budget "
             "holds ~2x the rows at 1-bit. Run this driver against a 2n-row "
             "table at bit_width=1 and an n-row table at bit_width=2 and "
-            "compare at equal idx_bytes; see docs/BQ_RECALL_BENCH.md.",
+            "compare at equal idx_bytes.",
         ],
     }
     dump()

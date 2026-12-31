@@ -397,8 +397,8 @@ Validation in `amoptions`:
   scan path (Hamming coarse + exact heap rerank), NOT TurboQuant —
   turbovec hard-rejects `bit_width < 2`. See `docs/ONEBIT_BQ.md`.
   It COMPOSES with `lists = N` (cell-contiguous sign
-  codes + per-cell Hamming; see `docs/ONEBIT_BQ.md` §7). The GUC *default*
-  (`turbovec.bit_width_default`) stays `2..=4` — BQ is opt-in, never a
+  codes + per-cell Hamming). The GUC *default*
+  (`turbovec.bit_width_default`) does not accept 1 — BQ is opt-in, never a
   default.
 - `dim == 0` or (`dim > 0` and `dim % 8 == 0`) — turbovec requires
   dim be a multiple of 8 internally.
@@ -581,41 +581,40 @@ index AM is still on the roadmap:
   logged with `log_newpage_buffer`, the full-page image that the
   built-in index AMs use for the same purpose.
 
-### 8.1 Index AM · buffer-cache-only reads
+### 8.1 All index reads go through the buffer manager
 
-**All index data is read through PostgreSQL's buffer manager**
-(`ReadBufferExtended` → pin → `page_data` → `UnlockReleaseBuffer`).
-pg_turbovec does **not** mmap or `pread` the relfile directly — the
-buffer manager is the single source of truth for page access. This
-is required for managed/sandboxed Postgres and gives consistent
-pinning/locking and clean crash + streaming-replication semantics.
-(v1.5.0–v1.18.x had an opt-out `mmap(MAP_PRIVATE)` fast path for the
-static regions; it was removed in v1.19.0. See
-`docs/BUFFER_CACHE_ONLY_DESIGN.md`.)
+Every read of index data goes through `ReadBufferExtended`.  The extension
+never opens, maps, or reads an index file itself.  Managed and sandboxed
+servers may forbid direct file access, and the buffer manager already gives
+page locks, crash safety, and correct reads on a standby.
 
-**Correctness backstops (unchanged):** the AM returns TIDs and the
-executor calls `heap_fetch`, which enforces transaction visibility —
-so a cache entry that lags a just-committed write can only return
-TIDs the visibility filter then rejects, never wrong rows.
-`xs_recheckorderby = true` makes the executor recompute the exact
-ORDER BY distance from the heap tuple, correcting any ranking error
-from the lossy quantized scan. Cache invalidation keys on
-`(relfilenode, am_version)`: REINDEX or any committed mutation bumps
-it and the next `cache::lookup` re-reads through the buffer manager.
+Versions 1.5.0 to 1.18 could map the read-only parts of the file instead.
+That only made the first scan in a backend faster; it was removed in 1.19.0,
+and its setting, `turbovec.mmap_static_blocked`, in 1.22.0.  The price is a
+page lookup, a pin, and a copy for each page when a backend fills its cache.
+Size `shared_buffers` to hold the compressed index to keep that cheap
+([`PRODUCTION.md`](PRODUCTION.md#shared_buffers)).
 
-**Out-of-core (>RAM) serving** is preserved without mmap: the IVF
-cell-scoped path (`OocIvfIndex::search_ooc`) gathers only the probed
-cells' contiguous code ranges via `relfile::gather_codes_ranges`,
-which reads only those cells' pages through the buffer manager — so
-the per-backend resident set stays O(probes·cell_size), not O(n). The
-cost the mmap path saved (per-page lookup/pin/lock + avoiding a
-second copy on a >shared_buffers index) is traded for full
-buffer-cache discipline; pg_turbovec's 7–15× compression mitigates
-it by making the index small enough to fit `shared_buffers`.
+What must stay true:
 
-**Locks:** scans hold `AccessShareLock`, aminsert `RowExclusiveLock`,
-ambulkdelete `ShareUpdateExclusiveLock` — unchanged.
+- Read the meta page and the chains it points to as one committed state, with
+  `relfile::read_consistent`.  It takes the rewrite lock on a primary.  WAL
+  replay does not take that lock, so on a standby it checks that no row moved
+  while it read.
+- The backend's cached copy is keyed on `(relfilenode, am_version)`, and every
+  scan reads the meta page to compare them.  A write that changes content must
+  raise `am_version`, or other backends keep the old copy and miss rows.
+- The index only proposes row positions.  The executor checks visibility in
+  the heap, and `xs_recheckorderby = true` makes it recompute the exact
+  distance, so a stale or lossy entry cannot return an invisible row or a
+  wrong distance.
+- Serving an index larger than RAM needs cell-contiguous codes and reads
+  limited to the probed cells (`relfile::gather_codes_ranges`), not a file
+  mapping.  The codes held for a query are then O(probes · cell size), not
+  O(n).  A flat or 1-bit index is always loaded whole.
 
+Scans hold `AccessShareLock`, `aminsert` holds `RowExclusiveLock`, and
+`ambulkdelete` holds `ShareUpdateExclusiveLock`.
 
 ## 9. GUCs
 
@@ -724,7 +723,7 @@ search latency, and on-disk size.
    means an `O(n)` rebuild on the next search. Mitigation: batch
    deletes during VACUUM (Phase 3).
 4. **Normalisation policy.** TurboQuant assumes unit-norm inputs.
-   `turbovec.normalize_on_insert = true` (default) does the right
+   `turbovec.normalize_on_insert = on` does the right
    thing transparently. Users who turn this off and feed non-
    unit-norm vectors get measurably worse recall — we should emit a
    `NOTICE` on `CREATE INDEX` when the GUC is off.

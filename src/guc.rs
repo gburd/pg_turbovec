@@ -745,9 +745,9 @@ pub fn register_gucs() {
     // REMOVED (v1.22.0): `turbovec.mmap_static_blocked` was a
     // deprecated no-op since v1.19.0 (pg_turbovec stopped mmapping
     // the relfile that release) and has now been removed per the
-    // documented one-minor deprecation window. `SET
-    // turbovec.mmap_static_blocked = ...` now errors like any other
-    // unknown GUC. See CHANGELOG.md and docs/BUFFER_CACHE_ONLY_DESIGN.md.
+    // documented one-minor deprecation window. Like any unknown
+    // `turbovec.*` name, PostgreSQL still accepts a `SET` of it, with no
+    // effect. See CHANGELOG.md and docs/ARCHITECTURE.md § 8.1.
 
     GucRegistry::define_enum_guc(
         c_str(b"turbovec.iterative_scan\0"),

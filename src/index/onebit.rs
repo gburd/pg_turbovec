@@ -205,8 +205,7 @@ pub fn codes_stride(dim: usize) -> usize {
 /// written, proven bit-identical, and benchmarked; it captured only the
 /// remaining ~27% of the achievable latency reduction and only above
 /// `dim >= 512`, losing to this function below that. It was declined.
-/// The measurements and the condition that would justify revisiting it
-/// are in `docs/ONEBIT_BQ.md` §7.
+/// The measurements are in `docs/ONEBIT_BQ.md`, "The Hamming kernel".
 ///
 /// ## Why this is bit-identical to the byte-wise count
 ///

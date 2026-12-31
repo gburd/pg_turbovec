@@ -41,12 +41,10 @@
 //! the main fork after a crash, restoring the empty meta page
 //! (Phase L hardening item 2).
 //!
-//! ## Truncate after rebuild
+//! ## File size
 //!
-//! [`write_full`] calls `RelationTruncate` when the new layout is
-//! smaller than the old one (Phase L hardening item 3), so a
-//! shrinking REINDEX or `ambulkdelete` consolidation actually
-//! frees disk pages instead of leaving them as orphans.
+//! The file never shrinks in place.  Blocks that a VACUUM or a relocated
+//! chain leaves unused are taken by later growth; REINDEX gives them back.
 
 use pgrx::pg_sys;
 use pgrx::prelude::*;
@@ -111,20 +109,13 @@ const GENERIC_XLOG_BATCH: usize = pg_sys::MAX_GENERIC_XLOG_PAGES as usize;
 /// and writes.
 const RELFILE_REWRITE_LOCK_BLK: pg_sys::BlockNumber = META_BLKNO;
 
-// v1.29.4 corruption-fix regression harness (test-only). Two knobs let a
-// single-backend `#[pg_test]` prove the meta-LAST write ordering:
-//   * WRITE_META_FIRST_FOR_TEST: restore the PRE-FIX order (meta written
-//     BEFORE the chains) so the test can demonstrate the fail-before.
-//   * INJECT_TEAR_BEFORE_IDS: simulate a `pg_terminate_backend`/cancel
-//     longjmp mid-rewrite by returning from write_full_inner right after
-//     the codes/scales chains but BEFORE the ids chain + final meta write
-//     (the exact window the real interrupt hits).
 #[cfg(any(test, feature = "pg_test"))]
 thread_local! {
-    pub(crate) static WRITE_META_FIRST_FOR_TEST: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-    pub(crate) static INJECT_TEAR_BEFORE_IDS: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
+    /// WAL records the relfile writers may still emit; `None` = no limit.
+    /// Once spent, every later page write is skipped, which leaves the file
+    /// as a cancel, a killed backend or a crash at that point would.
+    pub(crate) static WRITE_BUDGET: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
     /// Cancelled-VACUUM regression harness (operator report 2026-11-13).
     /// When `Some(k)`, the flat swap-remove loop in `vacuum.rs` aborts
     /// (returns) after `k` atomic swap-remove steps, simulating a
@@ -133,6 +124,46 @@ thread_local! {
     /// left the moved rows counted twice. `None` disables injection.
     pub(crate) static ABORT_SWAP_REMOVE_AFTER: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// Account for one WAL record; `false` when a test's [`WRITE_BUDGET`] is
+/// spent and the write must be skipped.
+#[inline]
+fn may_write_record() -> bool {
+    #[cfg(any(test, feature = "pg_test"))]
+    {
+        WRITE_BUDGET.with(|b| match b.get() {
+            Some(0) => false,
+            Some(n) => {
+                b.set(Some(n - 1));
+                true
+            }
+            None => true,
+        })
+    }
+    #[cfg(not(any(test, feature = "pg_test")))]
+    {
+        true
+    }
+}
+
+/// Marks an id that is not a heap TID: a TID fills bits 32-63 (block) and
+/// 0-15 (offset), never bit 16.
+const RETIRED_ID_BIT: u64 = 1 << 16;
+
+/// The id of a dead slot whose heap TID now belongs to another row.
+///
+/// VACUUM tombstones an IVF index's dead slots in place, and the heap then
+/// reuses their TIDs.  The new row usually belongs to another cell, so it
+/// cannot take the old slot over; it is appended, and the old slot gets this
+/// id, unique per slot, so that every id still names one slot.
+pub(crate) fn retired_id(slot: usize) -> u64 {
+    ((slot as u64) << 32) | RETIRED_ID_BIT
+}
+
+/// True for an id made by [`retired_id`].  It must never reach the heap.
+pub(crate) fn is_retired_id(id: u64) -> bool {
+    id & RETIRED_ID_BIT != 0
 }
 
 /// Take the shared side of the relfile-rewrite lock (a reader
@@ -410,6 +441,9 @@ pub(crate) unsafe fn write_meta_in_fork(
     fork: pg_sys::ForkNumber::Type,
     meta: &MetaPageData,
 ) {
+    if !may_write_record() {
+        return;
+    }
     let buf = if nblocks_in_fork(rel, fork) == 0 {
         extend_block_in_fork(rel, fork)
     } else {
@@ -603,6 +637,10 @@ pub(crate) unsafe fn write_chain_at(
                 extend_block(rel)
             };
             if state.is_null() {
+                if !may_write_record() {
+                    pg_sys::UnlockReleaseBuffer(buf);
+                    return;
+                }
                 state = pg_sys::GenericXLogStart(rel);
             }
             let page = pg_sys::GenericXLogRegisterBuffer(
@@ -631,6 +669,45 @@ pub(crate) unsafe fn write_chain_at(
         for buf in &bufs[..n_in_batch] {
             pg_sys::UnlockReleaseBuffer(*buf);
         }
+    }
+}
+
+/// Give `meta`, a freshly planned layout, blocks that do not collide with
+/// the layout the current meta page describes (see
+/// [`MetaPageData::place_over`]), and make the file large enough for it.
+/// Until the caller writes `meta`, the index stays readable as it was.
+///
+/// `in_place`: no slot holding a committed row changes.
+///
+/// # Safety
+/// Caller must hold the exclusive rewrite lock.
+unsafe fn place_chains(rel: pg_sys::Relation, meta: &mut MetaPageData, in_place: bool) {
+    if let Some(mut live) = read_meta(rel).filter(|m| m.n_vectors > 0) {
+        while let Some(moved) = meta.place_over(&live, in_place) {
+            extend_to(rel, moved.layout_end());
+            for (from, to, n) in live.tail_moves(&moved) {
+                copy_blocks(rel, from, to, n);
+            }
+            write_meta(rel, &moved);
+            live = moved;
+        }
+    }
+    extend_to(rel, meta.layout_end().max(1));
+}
+
+/// Copy `n` whole pages from block `from` to block `to`; the ranges must not
+/// overlap.
+///
+/// # Safety
+/// Caller must hold the exclusive rewrite lock.
+unsafe fn copy_blocks(rel: pg_sys::Relation, from: u32, to: u32, n: u32) {
+    const PAYLOAD: usize = crate::index::page::PAYLOAD_BYTES;
+    const PAGES: u32 = 256;
+    for start in (0..n).step_by(PAGES as usize) {
+        let pages = PAGES.min(n - start);
+        let bytes = u64::from(pages) * PAYLOAD as u64;
+        let chunk = read_chain(rel, from + start, 1, PAYLOAD as u32, bytes);
+        write_chain_at(rel, to + start, &chunk, 1, PAYLOAD as u32, bytes);
     }
 }
 
@@ -741,7 +818,6 @@ pub(crate) unsafe fn read_chain(
 /// both; aminsert and ambulkdelete take the heap-tuple lock,
 /// which is sufficient for the existing single-writer SPI path
 /// and remains so here.
-#[allow(clippy::too_many_arguments)]
 /// Write a complete 1-bit sign-BQ relfile: the packed sign-code chain,
 /// the ids chain, the corpus-mean chain, then the meta page LAST.
 ///
@@ -771,6 +847,7 @@ pub(crate) unsafe fn write_full_bq(
         None,
         &[],
         0,
+        /*in_place=*/ false,
     );
 }
 
@@ -803,6 +880,7 @@ pub(crate) unsafe fn write_full_bq_ivf(
         Some(ivf),
         &[],
         0,
+        /*in_place=*/ false,
     );
 }
 
@@ -850,9 +928,8 @@ pub(crate) unsafe fn write_full_bq_parts(
     ivf: Option<IvfParts<'_>>,
     tombstones: &[u8],
     degraded_lists: u32,
+    in_place: bool,
 ) {
-    use crate::index::page::MetaPageData;
-
     let mut meta = MetaPageData::plan_bq(dim, n_vectors, am_version);
     if n_vectors > 0 {
         assert_eq!(
@@ -895,24 +972,12 @@ pub(crate) unsafe fn write_full_bq_parts(
     // mean and the IVF chains — or the bitmap lands on top of one (the
     // v1.24.0 corruption class).
     if !tombstones.is_empty() && n_vectors > 0 {
-        let after_all = 1
-            + meta.codes_count
-            + meta.scales_count
-            + meta.ids_count
-            + meta.blocked_count
-            + meta.rotation_count
-            + meta.coarse_count
-            + meta.cell_dir_count
-            + meta.graph_count
-            + meta.bq_mean_count;
-        meta.tombstone_first = after_all;
+        meta.tombstone_first = meta.layout_end();
         meta.tombstone_bytes = tombstones.len() as u64;
         meta.tombstone_count = MetaPageData::byte_pages_needed(meta.tombstone_bytes);
     }
 
-    // Make room for every chain before writing any of them, so the meta
-    // page's offsets are valid the moment readers can see them.
-    extend_to(rel, meta.total_blocks().max(1));
+    place_chains(rel, &mut meta, in_place);
 
     if n_vectors > 0 {
         write_chain_at(
@@ -1005,7 +1070,8 @@ pub(crate) unsafe fn read_bq_mean(
     rel: pg_sys::Relation,
     meta: &crate::index::page::MetaPageData,
 ) -> Vec<f32> {
-    if meta.bq_mean_bytes == 0 || meta.bq_mean_first == 0 {
+    // An empty index has no mean yet, even if `dim` is already set.
+    if meta.n_vectors == 0 || meta.bq_mean_bytes == 0 || meta.bq_mean_first == 0 {
         return Vec::new();
     }
     let bytes = read_chain(
@@ -1098,6 +1164,16 @@ impl PreparedParts<'_> {
     }
 }
 
+/// Result of [`reconcile_flush_image`]: the image to write.
+pub(crate) struct Reconciled {
+    pub codes: Vec<u8>,
+    pub scales: Vec<f32>,
+    pub ids: Vec<u64>,
+    /// Slots whose TID was reused by a row that now sits elsewhere; the
+    /// caller must tombstone them.
+    pub retired: Vec<usize>,
+}
+
 /// v1.29.1 corruption fix #2 (deferred-flush lost-update): compute
 /// the reconciled flush image — the CURRENT on-disk state with this
 /// transaction's upserts (`touched_ids`) spliced in — as owned
@@ -1139,6 +1215,12 @@ impl PreparedParts<'_> {
 ///
 /// `stride` is bytes-per-vector (`dim * bit_width / 8`). Returns
 /// `(codes, scales, ids)` sized to the reconciled row count.
+///
+/// Slots below `cell_rows` belong to IVF cells and are only reached by
+/// queries near their cell.  A row whose TID is already in such a slot (the
+/// heap reused the TID of a vacuumed row) is appended instead, where every
+/// query looks, and the old slot is retired.  Pass 0 when slot order carries
+/// no meaning.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reconcile_flush_image(
     stride: usize,
@@ -1149,7 +1231,8 @@ pub(crate) fn reconcile_flush_image(
     snap_scales: &[f32],
     snap_ids: &[u64],
     touched_ids: &[u64],
-) -> (Vec<u8>, Vec<f32>, Vec<u64>) {
+    cell_rows: usize,
+) -> Reconciled {
     use std::collections::HashMap;
 
     let mut out_codes = disk_codes.to_vec();
@@ -1179,6 +1262,7 @@ pub(crate) fn reconcile_flush_image(
         }
     }
 
+    let mut retired = Vec::new();
     for &id in &ordered {
         let Some(&snap_slot) = snap_id_to_slot.get(&id) else {
             // The id was touched but is no longer in the snapshot
@@ -1187,7 +1271,13 @@ pub(crate) fn reconcile_flush_image(
         };
         let src_codes = &snap_codes[snap_slot * stride..(snap_slot + 1) * stride];
         let src_scale = snap_scales[snap_slot];
-        match disk_id_to_slot.get(&id).copied() {
+        let mut slot = disk_id_to_slot.get(&id).copied();
+        if let Some(old) = slot.filter(|&s| s < cell_rows) {
+            out_ids[old] = retired_id(old);
+            retired.push(old);
+            slot = None;
+        }
+        match slot {
             Some(dst) => {
                 // UPDATE in place.
                 out_codes[dst * stride..(dst + 1) * stride].copy_from_slice(src_codes);
@@ -1205,7 +1295,12 @@ pub(crate) fn reconcile_flush_image(
         }
     }
 
-    (out_codes, out_scales, out_ids)
+    Reconciled {
+        codes: out_codes,
+        scales: out_scales,
+        ids: out_ids,
+        retired,
+    }
 }
 
 /// The `am_version` a relfile rewrite must stamp: strictly greater than the
@@ -1218,9 +1313,10 @@ pub(crate) fn reconcile_flush_image(
 /// version as `version_existing + rows` from the meta it loaded at its first
 /// insert, which is stale if another writer committed in between; taking the
 /// max with `disk + 1` under the exclusive rewrite lock makes every committed
-/// rewrite's version unique and increasing. At `u32::MAX` (4 billion
-/// rewrites, unreachable in practice) the version saturates and would be
-/// reused; `saturating_add` only prevents it wrapping back to a small value.
+/// rewrite's version unique and increasing. The version grows by one per row
+/// inserted into or vacuumed from the index, and REINDEX resets it. At
+/// `u32::MAX` it saturates, and sessions would keep serving what they have
+/// cached; `saturating_add` only prevents it wrapping back to a small value.
 pub(crate) fn next_am_version(on_disk: Option<u32>, proposed: u32) -> u32 {
     match on_disk {
         Some(d) => proposed.max(d.saturating_add(1)),
@@ -1254,6 +1350,67 @@ mod next_am_version_tests {
     fn never_wraps_at_u32_max() {
         assert_eq!(next_am_version(Some(u32::MAX), 5), u32::MAX);
     }
+}
+
+/// Remove from `touched_ids` the rows that are not this transaction's.
+///
+/// `INSERT ... ON CONFLICT` that loses a race kills its heap tuple after
+/// `aminsert` has run.  VACUUM may then free the TID, and another transaction
+/// may put its own row there.  Writing the lost row would give that row a
+/// wrong vector, or leave an entry for an unused TID, which no later VACUUM
+/// reports.  A row still owned here stays owned until the transaction ends, so
+/// the answer cannot change before the write.
+///
+/// # Safety
+/// `rel` is the open index the rows belong to.
+pub(crate) unsafe fn drop_lost_rows(rel: pg_sys::Relation, touched_ids: &mut Vec<u64>) {
+    let form = &*(*rel).rd_index;
+    let heap = pg_sys::table_open(form.indrelid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+    // The validation pass of CREATE INDEX CONCURRENTLY inserts the rows of
+    // other transactions.  It holds this lock, which keeps VACUUM away.
+    let validating = !form.indisvalid
+        && pg_sys::CheckRelationLockedByMe(
+            heap,
+            pg_sys::ShareUpdateExclusiveLock as pg_sys::LOCKMODE,
+            false,
+        );
+    if (*(*heap).rd_rel).relam == pg_sys::HEAP_TABLE_AM_OID && !validating {
+        // By block, to look up each heap page once.
+        let mut by_block = touched_ids.clone();
+        by_block.sort_unstable();
+        by_block.dedup();
+        let heap_blocks = nblocks(heap);
+        let mut lost = std::collections::HashSet::<u64>::new();
+        for ids in by_block.chunk_by(|a, b| a >> 32 == b >> 32) {
+            pg_sys::check_for_interrupts!();
+            let (block, _) = pgrx::itemptr::u64_to_item_pointer_parts(ids[0]);
+            if block >= heap_blocks {
+                lost.extend(ids);
+                continue;
+            }
+            let buf = read_block(heap, block, /*exclusive=*/ false);
+            let page = pg_sys::BufferGetPage(buf);
+            lost.extend(ids.iter().filter(|&&id| !is_own_tuple(page, id)));
+            pg_sys::UnlockReleaseBuffer(buf);
+        }
+        touched_ids.retain(|id| !lost.contains(id));
+    }
+    pg_sys::table_close(heap, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+}
+
+/// True when this transaction inserted the tuple `id` names on its heap page.
+unsafe fn is_own_tuple(page: pg_sys::Page, id: u64) -> bool {
+    let (_, offset) = pgrx::itemptr::u64_to_item_pointer_parts(id);
+    if offset < 1 || offset > pg_sys::PageGetMaxOffsetNumber(page.cast()) {
+        return false;
+    }
+    let item = pg_sys::PageGetItemId(page, offset);
+    if (*item).lp_flags() != pg_sys::LP_NORMAL {
+        return false;
+    }
+    let tuple = pg_sys::PageGetItem(page.cast(), item).cast::<pg_sys::HeapTupleHeaderData>();
+    let xmin = pg_sys::submodules::htup::HeapTupleHeaderGetRawXmin(tuple);
+    pg_sys::TransactionIdIsCurrentTransactionId(xmin)
 }
 
 /// v1.29.1 corruption fix #2: the reconcile-on-flush write path used
@@ -1298,6 +1455,18 @@ pub(crate) unsafe fn reconcile_and_write_flush(
     lock_relfile_write(rel);
 
     let disk_meta = read_meta(rel);
+    // Two transactions can both insert the first row of an empty index with
+    // different dimensions; the second to commit must not mix strides.
+    if let Some(m) = disk_meta.filter(|m| m.n_vectors > 0) {
+        if m.dim != dim || m.bit_width != bit_width {
+            error!(
+                "turbovec: cannot add {dim}-dimension, {bit_width}-bit rows to index \"{}\", which holds {}-dimension, {}-bit rows",
+                crate::index::scan::index_relname(rel),
+                m.dim,
+                m.bit_width
+            );
+        }
+    }
     // v2.14.1: the version this flush stamps must be STRICTLY greater than
     // what is on disk now. `am_version` is this writer's own
     // `version_existing + rows`, computed from the meta it loaded at its first
@@ -1372,8 +1541,11 @@ pub(crate) unsafe fn reconcile_and_write_flush(
         _ => Vec::new(),
     };
     let disk_n: usize = disk_meta.as_ref().map_or(0, |m| m.n_vectors as usize);
+    let cell_rows = preserved_ivf.as_ref().map_or(0, |(_, dir, lists)| {
+        crate::index::ivf::CellDirectory::decode(dir, *lists as usize).total_vectors()
+    });
 
-    let (n_vectors, out_codes, out_scales, out_ids) = match disk_meta {
+    let image = match disk_meta {
         Some(m) if m.n_vectors > 0 => {
             // Re-read current on-disk chains under the held lock.
             let codes = read_chain(
@@ -1441,7 +1613,7 @@ pub(crate) unsafe fn reconcile_and_write_flush(
                     );
                 }
             }
-            let (oc, os, oi) = reconcile_flush_image(
+            reconcile_flush_image(
                 stride,
                 &codes,
                 &disk_scales,
@@ -1450,9 +1622,8 @@ pub(crate) unsafe fn reconcile_and_write_flush(
                 snap_scales,
                 snap_ids,
                 touched_ids,
-            );
-            let n = oi.len() as u64;
-            (n, oc, os, oi)
+                cell_rows as usize,
+            )
         }
         _ => {
             // No rows on disk. That is NOT "nothing to reconcile against":
@@ -1478,9 +1649,16 @@ pub(crate) unsafe fn reconcile_and_write_flush(
                     oi.push(*id);
                 }
             }
-            (oi.len() as u64, oc, os, oi)
+            Reconciled {
+                codes: oc,
+                scales: os,
+                ids: oi,
+                retired: Vec::new(),
+            }
         }
     };
+    let n_vectors = image.ids.len() as u64;
+    let (out_codes, out_scales, out_ids) = (image.codes, image.scales, image.ids);
 
     // Phase Z5: decide between carrying the cell layout forward (delta) and
     // dropping it (degrade to flat, pre-Z5 behaviour).
@@ -1492,8 +1670,6 @@ pub(crate) unsafe fn reconcile_and_write_flush(
     // degradation (which Z1 makes reportable).
     let ivf_carry = match &preserved_ivf {
         Some((centroids, dir_bytes, lists)) => {
-            let cell_rows = crate::index::ivf::CellDirectory::decode(dir_bytes, *lists as usize)
-                .total_vectors();
             if ivf_delta_within_bound(cell_rows, n_vectors) {
                 Some(IvfParts {
                     lists: *lists,
@@ -1518,23 +1694,24 @@ pub(crate) unsafe fn reconcile_and_write_flush(
         degraded_lists
     };
 
-    // Existing slots keep their positions (UPDATEs in place, INSERTs
-    // append), so the disk bitmap stays valid for slots `[0, disk_n)`.
-    // Clear the bit of any slot this transaction re-upserted (that id is
-    // live again), and extend with live (0) bits for appended slots.
-    let tombstones: Vec<u8> = if disk_tombstones.iter().all(|&b| b == 0) {
-        Vec::new()
+    // Existing slots keep their positions, so the disk bitmap stays valid for
+    // slots `[0, disk_n)`.  A slot this transaction wrote its own row into is
+    // live again, a retired slot is dead, and appended slots are live (0).
+    let mut tombstones = disk_tombstones;
+    if image.retired.is_empty() && tombstones.iter().all(|&b| b == 0) {
+        tombstones.clear();
     } else {
-        let mut t = disk_tombstones;
-        t.resize((n_vectors as usize).div_ceil(8), 0);
+        tombstones.resize((n_vectors as usize).div_ceil(8), 0);
         let touched: std::collections::HashSet<u64> = touched_ids.iter().copied().collect();
         for (slot, id) in out_ids.iter().enumerate().take(disk_n) {
             if touched.contains(id) {
-                t[slot / 8] &= !(1u8 << (slot % 8));
+                tombstones[slot / 8] &= !(1u8 << (slot % 8));
             }
         }
-        t
-    };
+        for slot in image.retired {
+            tombstones[slot / 8] |= 1u8 << (slot % 8);
+        }
+    }
 
     write_full_inner_with_tombstones(
         rel,
@@ -1550,6 +1727,10 @@ pub(crate) unsafe fn reconcile_and_write_flush(
         None,
         (!tombstones.is_empty()).then_some(tombstones.as_slice()),
         degraded_lists,
+        // Every slot rewritten or retired here carries the TID of a row this
+        // transaction inserted, so no committed row lives in it.
+        /*in_place=*/
+        true,
     );
 
     unlock_relfile_write(rel);
@@ -1787,6 +1968,51 @@ pub(crate) unsafe fn write_full_with_prepared_graph_and_tombstones(
             Some(tombstones)
         },
         /*degraded_lists=*/ 0,
+        /*in_place=*/ false,
+    );
+}
+
+/// Store a ColBERT index whose rows are those of `meta` plus some at the end,
+/// keeping its cells and calibration.
+///
+/// # Safety
+/// Caller must hold the exclusive rewrite lock and have read `meta` and the
+/// rows under it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn append_colbert(
+    rel: pg_sys::Relation,
+    meta: &MetaPageData,
+    dim: u32,
+    packed_codes: &[u8],
+    scales: &[f32],
+    slot_to_id: &[u64],
+    prepared: PreparedParts<'_>,
+    tombstones: &[u8],
+) {
+    let centroids = read_coarse_centroids(rel, meta);
+    let cell_dir = read_cell_directory_bytes(rel, meta);
+    write_full_inner_with_tombstones(
+        rel,
+        meta.bit_width,
+        dim,
+        slot_to_id.len() as u64,
+        packed_codes,
+        scales,
+        slot_to_id,
+        meta.am_version.saturating_add(1),
+        Some(prepared),
+        Some(IvfParts {
+            // An index that came out of a crash (init fork) has none, but only
+            // an IVF index may hold a TID in several slots.
+            lists: meta.lists.max(1),
+            coarse_centroids: &centroids,
+            cell_dir_bytes: &cell_dir,
+            colbert: true,
+        }),
+        None,
+        (!tombstones.is_empty()).then_some(tombstones),
+        /*degraded_lists=*/ 0,
+        /*in_place=*/ true,
     );
 }
 
@@ -2119,7 +2345,19 @@ pub(crate) unsafe fn write_full_empty_bq_ivf_degraded(
     am_version: u32,
     lists: u32,
 ) {
-    write_full_bq_parts(rel, dim, 0, &[], &[], &[], am_version, None, &[], lists);
+    write_full_bq_parts(
+        rel,
+        dim,
+        0,
+        &[],
+        &[],
+        &[],
+        am_version,
+        None,
+        &[],
+        lists,
+        false,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2151,6 +2389,7 @@ unsafe fn write_full_inner(
         graph,
         None,
         degraded_lists,
+        /*in_place=*/ false,
     )
 }
 
@@ -2182,6 +2421,7 @@ unsafe fn write_full_inner_with_tombstones(
     graph: Option<GraphParts<'_>>,
     tombstones: Option<&[u8]>,
     degraded_lists: u32,
+    in_place: bool,
 ) {
     // v1.7.1 revert: restored to v1.6.0's single-pass batched-
     // GenericXLog flow. Phase W-2 (v1.7.0) split this into
@@ -2361,79 +2601,17 @@ unsafe fn write_full_inner_with_tombstones(
     // agree on the layout and a re-persist never moves the chain.
     let tombstone_buf: &[u8] = tombstones.unwrap_or(&[]);
     if !tombstone_buf.is_empty() {
-        let after_all = 1
-            + meta.codes_count
-            + meta.scales_count
-            + meta.ids_count
-            + meta.blocked_count
-            + meta.rotation_count
-            + meta.coarse_count
-            + meta.cell_dir_count
-            + meta.graph_count
-            // See the identical sum in `write_tombstones_and_meta`: every
-            // chain must be counted or the tombstone chain lands on top of
-            // one (the v1.24.0 corruption). 0 for non-BQ kinds.
-            + meta.bq_mean_count;
-        meta.tombstone_first = after_all;
+        meta.tombstone_first = meta.layout_end();
         meta.tombstone_bytes = tombstone_buf.len() as u64;
         meta.tombstone_count = MetaPageData::byte_pages_needed(meta.tombstone_bytes);
     }
-    let new_total = meta.total_blocks().max(1);
+    place_chains(rel, &mut meta, in_place);
 
-    // Step 1: ensure the relation is at least `new_total` blocks
-    // long. write_chain_at will rewrite leading blocks and extend
-    // the tail itself, but the meta page (block 0) has to exist
-    // before we call write_meta when the relation is empty —
-    // write_meta handles that case via extend_block_in_fork.
-    //
-    // For the in-place rewrite path (`existing >= new_total`) we
-    // skip extend_to entirely and rely on write_chain_at's
-    // in-place branch.
-    let existing_before = nblocks(rel);
-    if existing_before < new_total {
-        // Pre-extend so the chain offsets in the meta page are
-        // valid the moment readers see them.
-        extend_to(rel, new_total);
-    }
-
-    // TEST-ONLY: reproduce the PRE-FIX meta-first ordering on demand so a
-    // #[pg_test] can show the fail-before (see WRITE_META_FIRST_FOR_TEST).
-    #[cfg(any(test, feature = "pg_test"))]
-    let _meta_first_for_test = WRITE_META_FIRST_FOR_TEST.with(|c| c.get());
-    #[cfg(any(test, feature = "pg_test"))]
-    if _meta_first_for_test {
-        write_meta(rel, &meta);
-    }
-
-    // v1.29.4 corruption fix (VACUUM-INDEPENDENT torn-write on interrupt):
-    // Write the row chains FIRST and the meta page LAST. This mirrors the
-    // build path's `write_blocked_phase_and_meta` crash-safety invariant.
-    //
-    // The bug this fixes: `write_chain_at` polls `check_for_interrupts!()`
-    // at the top of every GenericXLog batch, so a `pg_terminate_backend`
-    // (SIGTERM -> ProcDiePending) or a query-cancel during a deferred
-    // PreCommit flush can longjmp (FATAL) out of the chain write. The
-    // per-batch `GenericXLogFinish` page changes are PHYSICAL (WAL-logged,
-    // NOT rolled back on the transaction abort). With the OLD order
-    // (write_meta first, then chains), an interrupt after the meta commit
-    // but before the ids chain finished left `meta.n_vectors = N` pointing
-    // at an ids chain whose appended (or in-place) region was still the
-    // zero-initialised page bytes -> "id 0 appears in more than one slot"
-    // (a contiguous zeroed run in the middle/tail of the ids chain, with
-    // `count_matches` still true because the chain is physically N slots
-    // long). No VACUUM required. Evidence: a 730-slot zeroed run == the
-    // tail of one ids page, appearing immediately after the first
-    // writer-restart (`pg_terminate_backend`) in a 1.84M-row upsert repro.
-    //
-    // By writing every chain first and the meta LAST, an interrupt during
-    // the chain writes leaves block 0 (the meta) UNCHANGED, so readers /
-    // the next reconcile-flush still observe the previous, fully-valid
-    // `n_vectors` + chains. Any pages we extended/partially wrote past the
-    // old count are simply unreferenced until the next full rewrite (or
-    // the `RelationTruncate` below). The meta write itself is a single
-    // GenericXLog page op with no interrupt poll, so it cannot tear.
-    // Truncate stays AFTER the meta so a shrink never leaves the meta
-    // referencing a page past EOF.
+    // Chains first, meta page last.  Every chain write polls for interrupts,
+    // and page writes are not undone when a transaction aborts, so until the
+    // meta page is written the index must read as it did before.  That holds
+    // because `place_chains` kept the chains off every block the current meta
+    // page points to.
     if n_vectors > 0 {
         write_chain_at(
             rel,
@@ -2455,17 +2633,6 @@ unsafe fn write_full_inner_with_tombstones(
             meta.rows_per_scales_page,
             n_vectors,
         );
-
-        // TEST-ONLY: simulate a pg_terminate_backend/cancel longjmp landing
-        // AFTER codes+scales but BEFORE the ids chain (the real interrupt
-        // window). With meta-LAST the meta page is still the pre-flush one,
-        // so a reload observes the previous valid n_vectors + ids; with the
-        // pre-fix meta-FIRST order the meta already advanced -> torn ids.
-        #[cfg(any(test, feature = "pg_test"))]
-        if INJECT_TEAR_BEFORE_IDS.with(|c| c.get()) {
-            unlock_relfile_write(rel);
-            return;
-        }
 
         // Ids chain.
         let ids_bytes: &[u8] = std::slice::from_raw_parts(
@@ -2578,22 +2745,7 @@ unsafe fn write_full_inner_with_tombstones(
         }
     }
 
-    // Step 3 — Phase L hardening (item 3): release any trailing
-    // blocks left over from a larger previous layout. This
-    // matters after a shrinking REINDEX or `ambulkdelete`
-    // consolidation; without it, dropped rows linger on disk as
-    // orphan pages until the next REINDEX. `RelationTruncate`
-    // emits its own WAL record (`XLOG_SMGR_TRUNCATE`) and is
-    // crash-safe.
-    // v1.29.4 corruption fix (meta-LAST): the row chains are fully
-    // written; commit the meta page NOW so `n_vectors` only ever advances
-    // to N once the chain bytes backing all N slots are durably in place.
     write_meta(rel, &meta);
-
-    let existing_after = nblocks(rel);
-    if existing_after > new_total {
-        pg_sys::RelationTruncate(rel, new_total);
-    }
 
     // v1.29.1 corruption fix: the whole-relfile rewrite is complete
     // and internally consistent; release the exclusive rewrite lock
@@ -2912,40 +3064,24 @@ pub(crate) unsafe fn read_ids_only(rel: pg_sys::Relation, meta: &MetaPageData) -
     if meta.n_vectors == 0 {
         return Vec::new();
     }
-    // v1.29.1 corruption fix: same whole-chain read/rewrite
-    // serialization as `read_full`. `read_ids_only` is a reader too
-    // (turbovec_check, scan-path visibility). VACUUM's call already
-    // holds the exclusive side (same xact => no self-conflict). The
-    // ShareLock auto-releases if `read_chain` `error!`s or the tx
-    // aborts, and is released explicitly below on success.
-    lock_relfile_read(rel);
-    // v1.29.1 corruption fix (stale-meta race): RE-READ the meta page
-    // UNDER the lock so the ids-chain offsets / n_vectors we read
-    // with are the CURRENT relfile's, not the caller's pre-lock
-    // snapshot. A concurrent flush/vacuum completing between the
-    // caller's `read_meta` and this lock left `turbovec_check`
-    // (and any other read_ids_only caller) reading the NEW chain
-    // with STALE offsets/count — an over-read into zeroed trailing
-    // slots that surfaced as a transient "id 0 appears in more than
-    // one slot" false positive. Fall back to the caller's meta only
-    // if the meta page vanished (relation being dropped).
-    let cur = read_meta(rel).unwrap_or(*meta);
-    if cur.n_vectors == 0 {
-        unlock_relfile_read(rel);
-        return Vec::new();
-    }
-    let ids_bytes = read_chain(
+    read_consistent(rel, |cur| read_ids(rel, cur)).map_or_else(Vec::new, |(_, ids)| ids)
+}
+
+/// The ids chain `meta` describes.
+///
+/// # Safety
+/// As for [`read_rows`].
+pub(crate) unsafe fn read_ids(rel: pg_sys::Relation, meta: &MetaPageData) -> Vec<u64> {
+    read_chain(
         rel,
-        cur.ids_first,
+        meta.ids_first,
         std::mem::size_of::<u64>() as u32,
-        cur.rows_per_ids_page,
-        cur.n_vectors,
-    );
-    unlock_relfile_read(rel);
-    ids_bytes
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-        .collect()
+        meta.rows_per_ids_page,
+        meta.n_vectors,
+    )
+    .chunks_exact(8)
+    .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+    .collect()
 }
 
 /// Gather a set of contiguous slot ranges out of the codes chain
@@ -3048,9 +3184,7 @@ pub(crate) unsafe fn read_scales_only(rel: pg_sys::Relation, meta: &MetaPageData
 ///
 /// `*_count` fields are recomputed from the new `n_vectors` for
 /// consistency, but readers ignore them — they walk the chain by
-/// `n_vectors` only. The next `write_full` (build / aminsert
-/// commit-time flush) re-plans from scratch, packing the chains
-/// tightly.
+/// `n_vectors` only.
 ///
 /// **Phase P / v2 invariant:** the prepared SIMD-blocked chain
 /// (`blocked_first` / `blocked_count` / `blocked_bytes`) and the
@@ -3063,9 +3197,7 @@ pub(crate) unsafe fn read_scales_only(rel: pg_sys::Relation, meta: &MetaPageData
 /// We blank out the prepared-layout fields here so
 /// `MetaPageData::has_prepared_layout()` returns false and
 /// readers fall back to per-backend `pack::repack`. The on-disk
-/// blocked-chain pages are left where they are (mid-file gaps)
-/// to avoid having to re-extend the relation; the next
-/// `write_full_with_prepared` re-packs everything tight.
+/// blocked-chain pages are left where they are.
 ///
 /// # Safety
 ///
@@ -3133,29 +3265,76 @@ pub(crate) unsafe fn write_meta_shrink_in_place(
     write_meta(rel, &new_meta);
 }
 
-/// Truncate trailing pages of the ids chain after a shrink. The
-/// ids chain is the last chain in the file layout (block order:
-/// meta, codes, scales, ids), so any pages past the new ids tail
-/// are pure garbage and can be safely released.
+/// Run `read` on the current meta page such that the meta page and every
+/// chain `read` follows belong to one committed state of the index.
+/// Returns that meta page and the result, or `None` without a meta page.
 ///
-/// Pages between the now-shorter codes / scales chains and the
-/// ids chain remain in place — moving the ids chain backward
-/// would defeat the whole "don't rewrite the file" point. They'll
-/// be reclaimed at the next `write_full` (which re-packs).
+/// NB: `read` may run more than once, must not read the meta page itself,
+/// and must report bad data in its result rather than raise an error.
 ///
 /// # Safety
+/// Caller must hold a relation reference.
+pub(crate) unsafe fn read_consistent<T>(
+    rel: pg_sys::Relation,
+    read: impl Fn(&MetaPageData) -> T,
+) -> Option<(MetaPageData, T)> {
+    if pg_sys::RecoveryInProgress() {
+        return read_consistent_in_recovery(rel, read);
+    }
+    lock_relfile_read(rel);
+    let result = read_meta(rel).map(|meta| {
+        let value = read(&meta);
+        (meta, value)
+    });
+    unlock_relfile_read(rel);
+    result
+}
+
+/// [`read_consistent`] on a standby, where WAL replay does not take the
+/// rewrite lock.
 ///
-/// Caller must hold an exclusive relation lock.
-pub(crate) unsafe fn truncate_ids_tail(rel: pg_sys::Relation, meta: &MetaPageData) {
-    if meta.n_vectors == 0 && meta.ids_first == 0 {
-        return;
+/// Replay of an insert leaves every row a reader already follows in place,
+/// so most attempts can be kept: the test is that no chain moved and that
+/// the slots still hold the same ids.  What fails it is a VACUUM moving rows
+/// or a relocation.  A graph insert rewrites the links of earlier rows, so for
+/// a graph index the meta page must not have changed at all.
+///
+/// After a few such failures, hold the meta page's content lock during the
+/// read: every record that changes rows a reader follows comes with or after a
+/// meta page change, so replay waits.  That cannot deadlock, because a record
+/// that needs the meta page and other pages locks the meta page first.  It is
+/// the last resort because it delays replay and cannot be cancelled.  It does
+/// not pile up: while replay waits, the other readers' attempts succeed.
+unsafe fn read_consistent_in_recovery<T>(
+    rel: pg_sys::Relation,
+    read: impl Fn(&MetaPageData) -> T,
+) -> Option<(MetaPageData, T)> {
+    for _ in 0..5 {
+        pg_sys::check_for_interrupts!();
+        let meta = read_meta(rel)?;
+        let ids = read_ids(rel, &meta);
+        let value = read(&meta);
+        let now = read_meta(rel)?;
+        let same_rows = now == meta
+            || !meta.is_graph()
+                && now.n_vectors >= meta.n_vectors
+                && now.same_layout(&meta)
+                && read_ids(rel, &meta) == ids;
+        if same_rows {
+            return Some((meta, value));
+        }
     }
-    let new_ids_count = MetaPageData::padded_pages_needed(meta.n_vectors, meta.rows_per_ids_page);
-    let new_total = meta.ids_first + new_ids_count;
-    let cur = nblocks(rel);
-    if cur > new_total {
-        pg_sys::RelationTruncate(rel, new_total);
+    if nblocks(rel) == 0 {
+        return None;
     }
+    let buf = read_block(rel, META_BLKNO, /*exclusive=*/ false);
+    let page = std::slice::from_raw_parts(page_data(buf), BLCKSZ - PAGE_HEADER_BYTES);
+    let result = MetaPageData::decode(page).map(|meta| {
+        let value = read(&meta);
+        (meta, value)
+    });
+    pg_sys::UnlockReleaseBuffer(buf);
+    Some(result.unwrap_or_else(|e| error!("turbovec relfile: corrupt meta page: {}", e)))
 }
 
 /// Read every chain back into Rust-owned buffers. Returns
@@ -3186,58 +3365,30 @@ pub(crate) unsafe fn read_full_consistent(
     if meta_hint.n_vectors == 0 {
         return (*meta_hint, Vec::new(), Vec::new(), Vec::new());
     }
-    // v1.29.1 corruption fix: serialize the whole (meta + chains)
-    // read against a concurrent whole-relfile rewrite (insert-flush
-    // / vacuum-shrink). The heavyweight ShareLock is released
-    // explicitly on every return path below, and auto-released by
-    // the lock manager if any read `error!`s (longjmp) or the tx
-    // aborts — so a longjmp cannot leak it. See `lock_relfile_read`.
-    lock_relfile_read(rel);
-    // Re-read the meta page UNDER the lock so offsets + n_vectors we
-    // read the chains with are the CURRENT relfile's, not the
-    // caller's pre-lock snapshot.
-    let meta = match read_meta(rel) {
-        Some(m) => m,
-        None => {
-            unlock_relfile_read(rel);
-            return (*meta_hint, Vec::new(), Vec::new(), Vec::new());
-        }
-    };
-    if meta.n_vectors == 0 {
-        unlock_relfile_read(rel);
-        return (meta, Vec::new(), Vec::new(), Vec::new());
+    match read_consistent(rel, |meta| read_rows(rel, meta)) {
+        Some((meta, (codes, scales, ids))) => (meta, codes, scales, ids),
+        None => (*meta_hint, Vec::new(), Vec::new(), Vec::new()),
     }
+}
+
+/// The codes, scales and ids chains `meta` describes.
+///
+/// # Safety
+/// Caller must hold the rewrite lock, or call this from
+/// [`read_consistent`].
+pub(crate) unsafe fn read_rows(
+    rel: pg_sys::Relation,
+    meta: &MetaPageData,
+) -> (Vec<u8>, Vec<f32>, Vec<u64>) {
+    let n = meta.n_vectors;
     let codes = read_chain(
         rel,
         meta.codes_first,
         meta.stride_bytes,
         meta.rows_per_codes_page,
-        meta.n_vectors,
+        n,
     );
-    let scales_bytes = read_chain(
-        rel,
-        meta.scales_first,
-        std::mem::size_of::<f32>() as u32,
-        meta.rows_per_scales_page,
-        meta.n_vectors,
-    );
-    let ids_bytes = read_chain(
-        rel,
-        meta.ids_first,
-        std::mem::size_of::<u64>() as u32,
-        meta.rows_per_ids_page,
-        meta.n_vectors,
-    );
-    unlock_relfile_read(rel);
-    let scales: Vec<f32> = scales_bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    let ids: Vec<u64> = ids_bytes
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-        .collect();
-    (meta, codes, scales, ids)
+    (codes, read_scales_only(rel, meta), read_ids(rel, meta))
 }
 
 /// Back-compat wrapper: [`read_full_consistent`] but dropping the
@@ -3557,36 +3708,14 @@ pub(crate) unsafe fn write_tombstones_and_meta(
 ) {
     let tombstone_bytes = bitmap.len() as u64;
     let tombstone_count = MetaPageData::byte_pages_needed(tombstone_bytes);
-    // The tombstone chain is the last chain in the file. Its first
-    // block is whatever the existing tombstone chain already used
-    // (reuse in place) or, on the first vacuum, the first free block
-    // after every other chain -- INCLUDING the graph adjacency chain
-    // (Phase G-2b: a graph index's tombstone chain must be placed
-    // AFTER `graph_count`, or its computed offset collides with the
-    // already-persisted graph chain, silently corrupting it on the
-    // very next incremental `aminsert` -- a real bug found and fixed
-    // during G-2b's own test-writing; `graph_count` is `0` for
-    // every non-graph kind, so this is a no-op for flat/IVF/ColBERT).
-    let after_all_other_chains = 1
-        + old.codes_count
-        + old.scales_count
-        + old.ids_count
-        + old.blocked_count
-        + old.rotation_count
-        + old.coarse_count
-        + old.cell_dir_count
-        + old.graph_count
-        // MUST include the BQ mean chain. Omitting a chain here is not a
-        // cosmetic slip: the v1.24.0 corruption was exactly this sum
-        // missing `graph_count`, which placed the tombstone chain on top
-        // of the graph adjacency and corrupted the index on the first
-        // insert after VACUUM. `bq_mean_count` is 0 for every non-BQ
-        // kind, so this is a no-op except for 1-bit indexes.
-        + old.bq_mean_count;
+    // The tombstone chain is the last chain in the file: reuse its blocks, or
+    // start it behind every other chain on the first VACUUM.  Writing it in
+    // place before the meta page is safe: it only gains bits for rows that
+    // are dead to everyone.
     let tombstone_first = if old.tombstone_first != 0 {
         old.tombstone_first
     } else {
-        after_all_other_chains
+        old.layout_end()
     };
 
     // Ensure the relation has room for the chain before we write the
@@ -3918,7 +4047,7 @@ mod reconcile_tests {
         let snap_scales = vec![10.0f32, 11.0, 12.0];
         let snap_ids = vec![10u64, 11, 12];
         let touched = vec![12u64];
-        let (c, s, i) = reconcile_flush_image(
+        let merged = reconcile_flush_image(
             1,
             &disk_codes,
             &disk_scales,
@@ -3927,7 +4056,9 @@ mod reconcile_tests {
             &snap_scales,
             &snap_ids,
             &touched,
+            0,
         );
+        let (c, s, i) = (merged.codes, merged.scales, merged.ids);
         assert_eq!(i, vec![10, 11, 12]);
         assert_eq!(c, vec![v(10), v(11), v(12)]);
         assert_eq!(s, vec![10.0, 11.0, 12.0]);
@@ -3948,7 +4079,7 @@ mod reconcile_tests {
         let snap_scales = vec![10.0f32, 11.0, 12.0, 13.0, 99.0];
         let snap_ids = vec![10u64, 11, 12, 13, 99];
         let touched = vec![99u64];
-        let (c, s, i) = reconcile_flush_image(
+        let merged = reconcile_flush_image(
             1,
             &disk_codes,
             &disk_scales,
@@ -3957,7 +4088,9 @@ mod reconcile_tests {
             &snap_scales,
             &snap_ids,
             &touched,
+            0,
         );
+        let (c, s, i) = (merged.codes, merged.scales, merged.ids);
         assert_eq!(
             i,
             vec![10, 13, 99],
@@ -3983,7 +4116,7 @@ mod reconcile_tests {
         let snap_scales = vec![10.0f32, 111.0, 12.0];
         let snap_ids = vec![10u64, 11, 12];
         let touched = vec![11u64, 12u64];
-        let (c, s, i) = reconcile_flush_image(
+        let merged = reconcile_flush_image(
             1,
             &disk_codes,
             &disk_scales,
@@ -3992,7 +4125,9 @@ mod reconcile_tests {
             &snap_scales,
             &snap_ids,
             &touched,
+            0,
         );
+        let (c, s, i) = (merged.codes, merged.scales, merged.ids);
         assert_eq!(i, vec![10, 11, 12]);
         assert_eq!(
             c,
@@ -4016,7 +4151,7 @@ mod reconcile_tests {
         let snap_scales = vec![10.0f32, 12.5];
         let snap_ids = vec![10u64, 12];
         let touched = vec![12u64, 12u64, 12u64];
-        let (c, s, i) = reconcile_flush_image(
+        let merged = reconcile_flush_image(
             1,
             &disk_codes,
             &disk_scales,
@@ -4025,10 +4160,342 @@ mod reconcile_tests {
             &snap_scales,
             &snap_ids,
             &touched,
+            0,
         );
+        let (c, s, i) = (merged.codes, merged.scales, merged.ids);
         assert_eq!(i, vec![10, 12]);
         assert_eq!(c, vec![v(10), 0xCD]);
         assert_eq!(s, vec![10.0, 12.5]);
         assert_eq!(i.iter().filter(|&&x| x == 12).count(), 1);
+    }
+    /// The heap reused the TID of a vacuumed row.  In a cell, the new row
+    /// must not take the old row's slot: queries near it probe other cells.
+    #[test]
+    fn a_reused_tid_leaves_its_old_cell() {
+        let disk = (
+            vec![v(10), v(11), v(12)],
+            vec![10.0f32, 11.0, 12.0],
+            vec![10u64, 11, 12],
+        );
+        let snap = (
+            vec![v(10), 0xEE, 0xDD],
+            vec![10.0f32, 1.5, 2.5],
+            vec![10u64, 11, 12],
+        );
+        // Slots 0 and 1 are in cells, slot 2 is in the append region.
+        let m = reconcile_flush_image(
+            1,
+            &disk.0,
+            &disk.1,
+            &disk.2,
+            &snap.0,
+            &snap.1,
+            &snap.2,
+            &[11, 12],
+            2,
+        );
+        assert_eq!(m.retired, vec![1]);
+        assert!(super::is_retired_id(m.ids[1]));
+        assert_eq!((m.ids[0], m.ids[2], m.ids[3]), (10, 12, 11));
+        assert_eq!(m.codes, vec![v(10), v(11), 0xDD, 0xEE]);
+        assert_eq!(m.scales, vec![10.0, 11.0, 2.5, 1.5]);
+    }
+
+    #[test]
+    fn retired_ids_are_unique_and_never_a_tid() {
+        assert_ne!(super::retired_id(0), super::retired_id(1));
+        assert!(super::is_retired_id(super::retired_id(0)));
+        let last_tid = (u64::from(u32::MAX - 1) << 32) | 0xffff;
+        assert!(!super::is_retired_id(last_tid));
+    }
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+#[pgrx::pg_schema]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    const DIM: usize = 256;
+
+    fn vec_sql(seed: &str) -> String {
+        format!(
+            "('[' || (SELECT string_agg(cos(({seed}) * 0.013 * s + s * s)::float4::text, ',') \
+                        FROM generate_series(1, {DIM}) s) || ']')::turbovec.vector"
+        )
+    }
+
+    fn insert(ids: std::ops::Range<i64>, colbert: bool) {
+        let v = vec_sql("g");
+        let v = if colbert {
+            format!("ARRAY[{v}, {}]", vec_sql("-g"))
+        } else {
+            v
+        };
+        Spi::run(&format!(
+            "INSERT INTO t_int SELECT g, {v} FROM generate_series({}, {}) g",
+            ids.start,
+            ids.end - 1
+        ))
+        .unwrap();
+    }
+
+    fn index_oid() -> pg_sys::Oid {
+        Spi::get_one("SELECT 't_int_idx'::regclass::oid")
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The heap TIDs of the committed rows, as index ids.
+    fn heap_tids() -> HashSet<u64> {
+        Spi::connect(|c| {
+            c.select("SELECT ctid FROM t_int", None, &[])
+                .unwrap()
+                .map(|r| pgrx::itemptr::item_pointer_to_u64(r.get(1).unwrap().unwrap()))
+                .collect()
+        })
+    }
+
+    /// Everything a new backend reads from the index: it must be intact and
+    /// hold every row of the heap, each with the code it had before.
+    fn assert_intact(what: &str, before: &std::collections::HashMap<u64, Vec<u8>>) {
+        crate::cache::invalidate_all();
+        let bad: Option<String> = Spi::get_one(
+            "SELECT (SELECT coalesce(reason, 'row counts differ') \
+                       FROM turbovec.turbovec_check('t_int_idx'::regclass) \
+                      WHERE is_corrupt OR NOT count_matches)",
+        )
+        .unwrap();
+        assert_eq!(bad, None, "{what}");
+        let now = live_codes();
+        for (tid, code) in before {
+            assert_eq!(now.get(tid), Some(code), "{what}: row {tid:x} changed");
+        }
+    }
+
+    /// Codes of every live slot, by id (slots of one id are concatenated).
+    fn live_codes() -> std::collections::HashMap<u64, Vec<u8>> {
+        unsafe {
+            let rel = pg_sys::index_open(index_oid(), pg_sys::AccessShareLock as i32);
+            let (meta, (codes, ids, dead)) = read_consistent(rel, |m| {
+                let codes = read_chain(
+                    rel,
+                    m.codes_first,
+                    m.stride_bytes,
+                    m.rows_per_codes_page,
+                    m.n_vectors,
+                );
+                if m.is_graph() {
+                    let adjacency = read_graph_adjacency(rel, m).expect("adjacency");
+                    adjacency.validate(m.graph_entry_point).expect("graph");
+                }
+                if m.is_bq() {
+                    assert_eq!(read_bq_mean(rel, m).len(), DIM);
+                } else {
+                    validate_scales(rel, m).expect("scales");
+                }
+                (codes, read_ids(rel, m), read_tombstones(rel, m))
+            })
+            .expect("meta page");
+            pg_sys::index_close(rel, pg_sys::AccessShareLock as i32);
+            let stride = meta.stride_bytes as usize;
+            let mut out: std::collections::HashMap<u64, Vec<u8>> = Default::default();
+            for (slot, id) in ids.iter().enumerate() {
+                if dead.get(slot / 8).is_none_or(|b| b >> (slot % 8) & 1 == 0) {
+                    out.entry(*id)
+                        .or_default()
+                        .extend_from_slice(&codes[slot * stride..(slot + 1) * stride]);
+                }
+            }
+            out
+        }
+    }
+
+    fn vacuum(dead: &HashSet<u64>) {
+        unsafe extern "C-unwind" fn is_dead(
+            tid: pg_sys::ItemPointer,
+            state: *mut std::ffi::c_void,
+        ) -> bool {
+            (*state.cast::<HashSet<u64>>()).contains(&pgrx::itemptr::item_pointer_to_u64(*tid))
+        }
+        unsafe {
+            let rel = pg_sys::index_open(index_oid(), pg_sys::RowExclusiveLock as i32);
+            let mut info: pg_sys::IndexVacuumInfo = std::mem::zeroed();
+            info.index = rel;
+            crate::index::vacuum::ambulkdelete(
+                &mut info,
+                std::ptr::null_mut(),
+                Some(is_dead),
+                std::ptr::from_ref(dead).cast_mut().cast(),
+            );
+            pg_sys::index_close(rel, pg_sys::RowExclusiveLock as i32);
+        }
+    }
+
+    /// Insert `n` rows in a subtransaction that is cut off after each number
+    /// of WAL records in turn and rolled back, until one attempt gets
+    /// through.  The committed rows must stay readable after every attempt.
+    fn cut_off_everywhere(what: &str, first: i64, n: i64, colbert: bool) -> u32 {
+        let heap = heap_tids();
+        let before: std::collections::HashMap<_, _> = live_codes()
+            .into_iter()
+            .filter(|(id, _)| heap.contains(id))
+            .collect();
+        assert_eq!(before.len(), heap.len(), "{what}: setup");
+        for records in 0..200 {
+            unsafe { pg_sys::BeginInternalSubTransaction(std::ptr::null()) };
+            WRITE_BUDGET.with(|b| b.set(Some(records)));
+            insert(first..first + n, colbert);
+            crate::xact::flush_pending();
+            let left = WRITE_BUDGET.with(|b| b.replace(None));
+            unsafe { pg_sys::RollbackAndReleaseCurrentSubTransaction() };
+            assert_intact(&format!("{what}, cut off after {records} records"), &before);
+            if left != Some(0) {
+                return records;
+            }
+        }
+        panic!("{what}: the write never finished");
+    }
+
+    /// A cancel, a lost connection or a crash can stop a commit between any
+    /// two WAL records of the index write.  Grow an index through several
+    /// page boundaries, `step` rows per write, and stop it at every record.
+    /// `rows` fill the codes chain's last page exactly, so the first write
+    /// already needs the block behind it.
+    fn stop_every_write(with: &str, rows: i64, step: i64) {
+        Spi::run("SET search_path = public, turbovec; SET client_min_messages = error").unwrap();
+        let colbert = with.contains("lists = 4");
+        let (ty, ops) = if colbert {
+            ("turbovec.vector[]", "vec_colbert_ops")
+        } else {
+            ("turbovec.vector", "vec_cosine_ops")
+        };
+        Spi::run(&format!("CREATE TABLE t_int (id bigint, emb {ty})")).unwrap();
+        insert(1..rows + 1, colbert);
+        Spi::run(&format!(
+            "CREATE INDEX t_int_idx ON t_int USING turbovec (emb {ops}) WITH ({with})"
+        ))
+        .unwrap();
+        let mut longest = 0;
+        for round in 1..=2 {
+            longest = longest.max(cut_off_everywhere(with, 10_000, step, colbert));
+            insert(1_000 * round..1_000 * round + step * 8, colbert);
+            crate::xact::flush_pending();
+        }
+        if !with.contains("graph") {
+            let dead: HashSet<u64> = heap_tids().into_iter().take(40).collect();
+            for tid in &dead {
+                let (block, offset) = pgrx::itemptr::u64_to_item_pointer_parts(*tid);
+                Spi::run(&format!(
+                    "DELETE FROM t_int WHERE ctid = '({block},{offset})'"
+                ))
+                .unwrap();
+            }
+            vacuum(&dead);
+            cut_off_everywhere(&format!("{with}, after VACUUM"), 10_000, step, colbert);
+        }
+        assert!(longest >= 3, "the writes were too short to test: {longest}");
+    }
+
+    #[pg_test]
+    fn an_interrupted_write_keeps_a_4_bit_index() {
+        stop_every_write("bit_width = 4", 315, 90);
+    }
+
+    #[pg_test]
+    fn an_interrupted_write_keeps_a_2_bit_index() {
+        stop_every_write("bit_width = 2", 381, 90);
+    }
+
+    #[pg_test]
+    fn an_interrupted_write_keeps_an_ivf_index() {
+        stop_every_write("bit_width = 4, lists = 8", 315, 90);
+    }
+
+    #[pg_test]
+    fn an_interrupted_write_keeps_a_1_bit_index() {
+        stop_every_write("bit_width = 1", 510, 2);
+    }
+
+    #[pg_test]
+    fn an_interrupted_write_keeps_a_1_bit_ivf_index() {
+        stop_every_write("bit_width = 1, lists = 8", 510, 2);
+    }
+
+    #[pg_test]
+    fn an_interrupted_write_keeps_a_graph_index() {
+        stop_every_write("bit_width = 4, graph = true", 126, 2);
+    }
+
+    #[pg_test]
+    fn an_interrupted_write_keeps_a_colbert_index() {
+        stop_every_write("bit_width = 4, lists = 4", 315, 2);
+    }
+
+    /// The reused-TID path writes in place: stop it at every record too.
+    #[pg_test]
+    fn an_interrupted_write_of_a_reused_tid_leaves_the_index_as_it_was() {
+        Spi::run("SET search_path = public, turbovec; SET client_min_messages = error").unwrap();
+        Spi::run("CREATE TABLE t_int (id bigint, emb turbovec.vector)").unwrap();
+        insert(1..401, false);
+        Spi::run(
+            "CREATE INDEX t_int_idx ON t_int USING turbovec (emb vec_cosine_ops) \
+             WITH (bit_width = 4, lists = 8)",
+        )
+        .unwrap();
+        let tid: pg_sys::ItemPointerData =
+            Spi::get_one("DELETE FROM t_int WHERE id = 200 RETURNING ctid")
+                .unwrap()
+                .unwrap();
+        let tid = pgrx::itemptr::item_pointer_to_u64(tid);
+        vacuum(&HashSet::from([tid]));
+        let before = live_codes();
+        assert_eq!(before.len(), 399);
+        for records in 0..50 {
+            crate::cache::invalidate_all();
+            WRITE_BUDGET.with(|b| b.set(Some(records)));
+            unsafe {
+                let rel = pg_sys::index_open(index_oid(), pg_sys::RowExclusiveLock as i32);
+                let (mut idx, _, version) =
+                    crate::index::insert::load_mutable_from_disk(rel, 4, DIM);
+                pg_sys::index_close(rel, pg_sys::RowExclusiveLock as i32);
+                let v: Vec<f32> = (0..DIM).map(|j| ((j * j) as f32 * 0.7).sin()).collect();
+                let v = crate::kernels::normalise_to_vec(&v);
+                idx.remove(tid);
+                idx.add_with_ids(&v, &[tid]).unwrap();
+                let state = crate::cache::PersistState {
+                    bit_width: 4,
+                    dim: DIM as i32,
+                    n_vectors: idx.len() as i64,
+                    version: version + 1,
+                    live_ids: idx.slot_to_id().to_vec(),
+                    touched_ids: vec![tid],
+                    touched_subxacts: vec![1],
+                };
+                crate::xact::flush_to_relfile_for_test(index_oid(), &idx, &state);
+            }
+            let left = WRITE_BUDGET.with(|b| b.replace(None));
+            assert_intact(
+                &format!("reused TID, cut off after {records} records"),
+                &before,
+            );
+            if left != Some(0) {
+                assert!(
+                    live_codes().contains_key(&tid),
+                    "the new row is in the index"
+                );
+                let slots: Option<i64> = Spi::get_one(
+                    "SELECT n_vectors FROM turbovec.turbovec_check('t_int_idx'::regclass)",
+                )
+                .unwrap();
+                assert_eq!(
+                    slots,
+                    Some(401),
+                    "the new row is appended, not put in the old cell"
+                );
+                return;
+            }
+        }
+        panic!("the write never finished");
     }
 }

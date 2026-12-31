@@ -18,11 +18,11 @@ restricted-superuser role model). It is vendor-neutral: it describes the
   `FlushRelationBuffers`. `scripts/drift-check.sh` (§ 11a) fails on any of these
   outside that one line.
 - Index state therefore **replicates to physical standbys** like any other
-  relation. One difference from the primary: on the primary a lock keeps a scan
-  from loading the index while a commit rewrites it, and WAL replay does not
-  take that lock. An attempt to provoke a wrong result this way found none, but
-  nothing rules it out. If a scan on a standby reports a corrupt index, retry it,
-  and run `turbovec.turbovec_check()` on the primary, before a REINDEX.
+  relation, and standby queries return the same results as the primary. Before
+  v2.17.2 a standby query could fail with "corrupt relfile", or crash its
+  session on a 1-bit index, while the primary wrote to the index. When a
+  VACUUM keeps moving rows during a load, a standby query may briefly hold up
+  WAL replay to get a consistent read.
 - **No extension-managed files outside the relation.** All index data lives in
   the index relfile (main fork) and is read through PostgreSQL's shared-buffer
   cache; there is no side-table, no `mmap`, and no on-disk state the platform's
@@ -47,10 +47,9 @@ restricted-superuser role model). It is vendor-neutral: it describes the
 
 - Read paths work on replicas: the read functions and the index scan are
   read-only.
-- **Space reclaim (relation truncation) is deferred while a reader holds the
-  visibility horizon** — expected behavior on any platform with read replicas
-  and `hot_standby_feedback` enabled. Truncation proceeds once the horizon is
-  released; there is no wrong-results window, only deferred space return.
+- **Disk space comes back with `REINDEX`, not with VACUUM.** VACUUM frees pages
+  inside the index file for later inserts, but never shortens the file, so it
+  takes no lock that would block queries on a replica.
 
 ## Cancellation and timeouts
 

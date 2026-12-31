@@ -149,8 +149,7 @@ fn knn(
 }
 
 /// Dispatch on whether the caller supplied an allowlist. Translates
-/// the bigint[] to the u64 buffer the kernel expects, dropping NULL
-/// entries.
+/// the bigint[] to the u64 buffer the kernel expects.
 fn run_search(
     idx: &IdMapIndex,
     query: &[f32],

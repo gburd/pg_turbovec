@@ -51,7 +51,7 @@ jobs:
       - name: Drift-check, and require a green test.yml run on this commit
         if: steps.check.outputs.skip != 'true'
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          API_TOKEN: ${{ github.token }}
         run: |
           bash scripts/drift-check.sh
           bash ci/require-green.sh

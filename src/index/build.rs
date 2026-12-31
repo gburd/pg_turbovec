@@ -279,7 +279,7 @@ fn ivf_trainer_from_guc() -> ivf::Trainer {
 /// # Safety
 /// `index_relation` is a valid index relation with a populated
 /// tuple descriptor (true throughout `ambuild` / `ambuildempty`).
-unsafe fn is_colbert_index(index_relation: pg_sys::Relation) -> bool {
+pub(crate) unsafe fn is_colbert_index(index_relation: pg_sys::Relation) -> bool {
     let tupdesc = (*index_relation).rd_att;
     if tupdesc.is_null() {
         return false;
@@ -444,6 +444,10 @@ struct BuildState {
     chunk_rows: usize,
     /// Number of heap tuples we were called for (alive + dead).
     heap_seen: u64,
+    /// `dim` comes from the `dim` option or from a live row.
+    dim_is_final: bool,
+    /// A dead row was left out of the index (see [`Self::accept`]).
+    skipped_dead: bool,
     /// Bounded rayon pool for the quantize phase. `add_with_ids` →
     /// `encode` fans out across this pool's threads instead of rayon's
     /// global all-cores pool. Sized from `turbovec.build_parallelism`
@@ -549,6 +553,40 @@ impl BuildState {
     /// regardless of corpus size (Phase W streaming spirit).
     fn ivf_sample_cap(&self) -> usize {
         self.lists.saturating_mul(256)
+    }
+
+    /// Decide whether to index a row of `row_dim` dimensions.
+    ///
+    /// The user can no longer see or fix a dead row, so it must not fail the
+    /// build: it is left out if it does not fit, and the first live row
+    /// overrides a dimension taken from dead ones.
+    fn accept(&mut self, alive: bool, row_dim: usize) -> bool {
+        let fits = self.dim.map_or(row_dim % 8 == 0, |d| d == row_dim);
+        if !alive {
+            self.skipped_dead |= !fits;
+            return fits;
+        }
+        if !fits && !self.dim_is_final && self.dim.is_some() {
+            self.forget_dead_rows();
+        }
+        self.dim_is_final = true;
+        // A live row that does not fit is the caller's to report.
+        true
+    }
+
+    /// Start over without the rows taken so far, all of them dead.
+    fn forget_dead_rows(&mut self) {
+        self.skipped_dead = true;
+        self.dim = None;
+        self.idx = None;
+        self.pending_flat.clear();
+        self.pending_ids.clear();
+        self.ivf_spill = None;
+        self.ivf_sample.clear();
+        self.ivf_sample_count = 0;
+        self.ivf_seen = 0;
+        self.ivf_rng = rand::SeedableRng::seed_from_u64(ivf::IVF_SEED);
+        self.ivf_rotation = None;
     }
 
     /// Reservoir-sample one NORMALISED row for k-means training. Called
@@ -729,6 +767,8 @@ pub(crate) unsafe extern "C-unwind" fn ambuild(
         // pinned via reloptions we can compute it up front.
         chunk_rows: usize::MAX,
         heap_seen: 0,
+        dim_is_final: initial_dim.is_some(),
+        skipped_dead: false,
         pool: std::ptr::null(),
         ivf_spill: None,
         ivf_sample: Vec::new(),
@@ -817,6 +857,16 @@ pub(crate) unsafe extern "C-unwind" fn ambuild(
         std::ptr::null_mut(),
     );
     state.heap_seen = n_seen as u64;
+    // An index of nothing but dead rows would reject other dimensions until
+    // the next VACUUM.  REINDEX must keep them: it leaves a valid index open to
+    // the snapshots that see them.
+    if state.dim.is_some() && !state.dim_is_final && !pg_sys::ReindexIsProcessingIndex(indexrelid) {
+        state.forget_dead_rows();
+    }
+    if state.skipped_dead {
+        // Keeps snapshots that still see the skipped rows off this index.
+        (*index_info).ii_BrokenHotChain = true;
+    }
 
     // v2.10.2: tell the user the ANN path exists.
     //
@@ -2039,20 +2089,27 @@ unsafe fn colbert_build_callback(
     state: &mut BuildState,
     tid: pg_sys::ItemPointerData,
     datum: pg_sys::Datum,
+    alive: bool,
 ) {
-    let tokens: Option<Vec<Vector>> = pgrx::FromDatum::from_datum(datum, false);
-    let Some(tokens) = tokens else {
+    let tokens: Vec<Vector> = <Vec<Option<Vector>> as pgrx::FromDatum>::from_datum(datum, false)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter(|t| t.dim() > 0)
+        .collect();
+    let Some(row_dim) = tokens.first().map(Vector::dim) else {
         return;
     };
-    if tokens.is_empty() {
+    if !alive && tokens.iter().any(|t| t.dim() != row_dim) {
+        state.skipped_dead = true;
+        return;
+    }
+    if !state.accept(alive, row_dim) {
         return;
     }
     let id = pgrx::itemptr::item_pointer_to_u64(tid);
     for tok in &tokens {
         let row_dim = tok.dim();
-        if row_dim == 0 {
-            continue;
-        }
         if row_dim % 8 != 0 {
             error!(
                 "turbovec ambuild (colbert): token dim must be a multiple of 8 (got {})",
@@ -2102,9 +2159,14 @@ unsafe fn colbert_build_callback(
     }
 }
 
-/// Per-tuple callback invoked by `index_build_range_scan`. We treat
-/// dead tuples (`tuple_is_alive == false`) like NULL: they are skipped
-/// rather than indexed, matching pgvector's policy.
+/// Per-tuple callback invoked by `index_build_range_scan`.
+///
+/// `tuple_is_alive` is false for a row that is deleted but still visible to
+/// some older snapshot.  It is indexed all the same, or a transaction holding
+/// that snapshot would miss the row; VACUUM removes the entry later.  The
+/// exceptions are a row that does not fit (see [`BuildState::accept`]) and one
+/// whose value is gone (see [`fetch_dead_value`]).
+///
 /// Z6: per-tuple memory-context wrapper around [`build_callback_inner`].
 ///
 /// `Vector` is a `PostgresType` stored as CBOR, so `FromDatum::from_datum`
@@ -2121,7 +2183,7 @@ unsafe fn colbert_build_callback(
 ///
 /// See `benches/results/z6_buildmem_20260922/FINDINGS.md`.
 unsafe extern "C-unwind" fn build_callback(
-    index_relation: pg_sys::Relation,
+    _index_relation: pg_sys::Relation,
     tid: pg_sys::ItemPointer,
     values: *mut pg_sys::Datum,
     isnull: *mut bool,
@@ -2130,37 +2192,60 @@ unsafe extern "C-unwind" fn build_callback(
 ) {
     let state = &mut *(state_ptr as *mut BuildState);
     let old_cxt = pg_sys::MemoryContextSwitchTo(state.per_tuple_cxt);
-    build_callback_inner(
-        index_relation,
-        tid,
-        values,
-        isnull,
-        tuple_is_alive,
-        state_ptr,
-    );
+    build_callback_inner(tid, values, isnull, tuple_is_alive, state_ptr);
     pg_sys::MemoryContextSwitchTo(old_cxt);
     // O(1) on a context holding one row's worth of chunks.
     pg_sys::MemoryContextReset(state.per_tuple_cxt);
 }
 
+/// The value of a dead row, copied out of the TOAST table, or `None` if it is
+/// no longer there.
+///
+/// The TOAST table is vacuumed on its own schedule, so the value can go while
+/// the row itself still counts as recently dead.  By then no snapshot of this
+/// database sees the row.
+unsafe fn fetch_dead_value(datum: pg_sys::Datum) -> Option<pg_sys::Datum> {
+    let value = datum.cast_mut_ptr::<pg_sys::varlena>();
+    if !pgrx::varlena::varatt_is_1b_e(value) {
+        return Some(datum);
+    }
+    // Only a subtransaction can recover from the error a missing value raises.
+    let cxt = pg_sys::CurrentMemoryContext;
+    let owner = pg_sys::CurrentResourceOwner;
+    pg_sys::BeginInternalSubTransaction(std::ptr::null());
+    pg_sys::MemoryContextSwitchTo(cxt);
+    let fetched = PgTryBuilder::new(|| Some(pg_sys::pg_detoast_datum_packed(value)))
+        .catch_when(PgSqlErrorCode::ERRCODE_DATA_CORRUPTED, |_| None)
+        .execute();
+    if fetched.is_some() {
+        pg_sys::ReleaseCurrentSubTransaction();
+    } else {
+        pg_sys::RollbackAndReleaseCurrentSubTransaction();
+    }
+    pg_sys::MemoryContextSwitchTo(cxt);
+    pg_sys::CurrentResourceOwner = owner;
+    fetched.map(pg_sys::Datum::from)
+}
+
 unsafe fn build_callback_inner(
-    index_relation: pg_sys::Relation,
     tid: pg_sys::ItemPointer,
     values: *mut pg_sys::Datum,
     isnull: *mut bool,
-    tuple_is_alive: bool,
+    alive: bool,
     state_ptr: *mut std::ffi::c_void,
 ) {
-    if !tuple_is_alive {
-        return;
-    }
-    let _ = index_relation;
-
     let state = &mut *(state_ptr as *mut BuildState);
     if *isnull {
         return;
     }
-    let datum = *values;
+    let mut datum = *values;
+    if !alive {
+        let Some(fetched) = fetch_dead_value(datum) else {
+            state.skipped_dead = true;
+            return;
+        };
+        datum = fetched;
+    }
 
     // Phase F-2: ColBERT token index. The indexed value is a
     // `turbovec.vector[]` (the doc's token arrays); unnest it into N
@@ -2172,7 +2257,7 @@ unsafe fn build_callback_inner(
     // (spill, sample, rotation) is shared with the single-vector IVF
     // path and was opened the same way.
     if state.colbert {
-        colbert_build_callback(state, *tid, datum);
+        colbert_build_callback(state, *tid, datum, alive);
         return;
     }
 
@@ -2182,7 +2267,7 @@ unsafe fn build_callback_inner(
     };
 
     let row_dim = value.dim();
-    if row_dim == 0 {
+    if row_dim == 0 || !state.accept(alive, row_dim) {
         return;
     }
     if row_dim % 8 != 0 {

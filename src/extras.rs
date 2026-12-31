@@ -451,9 +451,24 @@ fn turbovec_check(
         // we take our own ShareLock around BOTH the meta re-read and
         // the ids read so they're one consistent observation. Same-
         // xact ShareLock nesting does not self-conflict.
-        crate::index::relfile::lock_relfile_read(rel);
-        let meta_consistent = crate::index::relfile::read_meta(rel).unwrap_or(meta);
-        let ids = crate::index::relfile::read_ids_only(rel, &meta_consistent);
+        use crate::index::relfile;
+        let (meta_consistent, (ids, scales, mean, directory, adjacency, tombstones)) =
+            relfile::read_consistent(rel, |m| {
+                let scales = if m.is_bq() {
+                    Ok(())
+                } else {
+                    relfile::validate_scales(rel, m)
+                };
+                (
+                    relfile::read_ids(rel, m),
+                    scales,
+                    relfile::read_bq_mean(rel, m),
+                    relfile::read_cell_directory(rel, m),
+                    relfile::try_read_graph_adjacency(rel, m),
+                    relfile::read_tombstones(rel, m),
+                )
+            })
+            .unwrap_or_else(|| error!("turbovec_check: the index has no meta page"));
         // Field report 2026-09-05: reading only meta+ids made this check
         // BLIND to a scan-fatal fault. On a ~2.18M-vector IVF index the
         // scales chain was the only damaged region, so every KNN scan died
@@ -469,11 +484,7 @@ fn turbovec_check(
         // one would report every BQ index corrupt. Skip it for that kind
         // only -- every other kind keeps the v2.2.2 check that closed the
         // scan-fatal blind spot.
-        let scales_problem = if meta_consistent.is_bq() {
-            None
-        } else {
-            crate::index::relfile::validate_scales(rel, &meta_consistent).err()
-        };
+        let scales_problem = scales.err();
         // A 1-bit sign-BQ index's mean vector is scan-FATAL if missing or
         // the wrong length: the scan path ERRORs rather than serve uncentred
         // results (the documented R@10 = 0.0 footgun), so reporting such an
@@ -487,7 +498,6 @@ fn turbovec_check(
         // meta/ids/scales reads so every observation is one snapshot (the
         // v1.29.1 monitor-consistency invariant).
         let bq_problem = if meta_consistent.is_bq() && meta_consistent.n_vectors > 0 {
-            let mean = crate::index::relfile::read_bq_mean(rel, &meta_consistent);
             if mean.len() != meta_consistent.dim as usize {
                 Some(format!(
                     "1-bit (BQ) index is missing its corpus-mean vector (read {} f32, expected {}); every scan against it errors",
@@ -495,7 +505,7 @@ fn turbovec_check(
                     meta_consistent.dim
                 ))
             } else if meta_consistent.has_ivf() && !meta_consistent.is_degraded() {
-                match crate::index::relfile::read_cell_directory(rel, &meta_consistent) {
+                match directory {
                     None => {
                         Some("IVF+BQ index reports lists > 0 but has no cell directory".to_string())
                     }
@@ -512,7 +522,6 @@ fn turbovec_check(
         } else {
             None
         };
-        crate::index::relfile::unlock_relfile_read(rel);
         let meta = meta_consistent;
         let slot_count = ids.len() as i64;
         let count_matches = meta.n_vectors == ids.len() as u64;
@@ -544,7 +553,7 @@ fn turbovec_check(
         // invariants. No-op for flat/IVF/ColBERT (`has_graph()` is
         // false), so those kinds keep byte-identical behaviour.
         if meta.is_graph() {
-            let graph_reason = match crate::index::relfile::try_read_graph_adjacency(rel, &meta) {
+            let graph_reason = match adjacency {
                 Err(e) => Some(format!("graph adjacency chain failed to decode: {e}")),
                 Ok(None) if meta.n_vectors > 0 => {
                     Some("graph index has no persisted adjacency chain".to_string())
@@ -580,7 +589,6 @@ fn turbovec_check(
         }
         let is_corrupt = reason.is_some();
 
-        let tombstones = crate::index::relfile::read_tombstones(rel, &meta);
         let dead = tombstones
             .iter()
             .map(|b| b.count_ones() as u64)

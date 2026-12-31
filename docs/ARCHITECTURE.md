@@ -517,7 +517,7 @@ backend that only ever scans never pays it.
 | `amgettuple`          | Build/lookup a read-only `ScanHandle` (a `ReadOnlyIndex`, no `id_to_slot` HashMap) on first call, run `search` on it, then drain cached results |
 | `amendscan`           | Drop scan state                                                       |
 | `ambulkdelete`        | For each dead CTID, `IdMapIndex::remove(ctid_to_u64)`; mark dirty     |
-| `amvacuumcleanup`     | No-op — `ambulkdelete` already wrote the new meta page and truncated trailing pages |
+| `amvacuumcleanup`     | No-op — `ambulkdelete` already wrote the new meta page                       |
 | `amcostestimate`      | Cost ≈ `n_vectors * dim * bit_width / 8 / SIMD_WIDTH * limit`         |
 | `amoptions`           | Validate reloptions                                                   |
 | `amvalidate`          | Verify opclass support functions resolve                              |
@@ -572,9 +572,7 @@ index AM is still on the roadmap:
 - Crash safety derives from WAL on the index relation's main
   fork: every page write goes through `GenericXLog`
   (`GenericXLogStart` / `RegisterBuffer` / `Finish`), except the
-  init-fork page described below, and
-  `RelationTruncate` after a shrinking `ambulkdelete` emits
-  `XLOG_SMGR_TRUNCATE`. An interrupted `INSERT` rolls back,
+  init-fork page described below. An interrupted `INSERT` rolls back,
   leaving the cached `IdMapIndex` to be discarded on the next
   cache invalidation. **A crash during a long ambuild that has
   not yet committed will leave the index empty until rebuilt**

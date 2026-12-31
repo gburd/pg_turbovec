@@ -235,11 +235,10 @@ fn colbert_search_persistent(
     let indexoid = unsafe { find_colbert_index(&heap, attnum_for(rel, token_col))? };
 
     // Load (or warm-hit) the persistent token index as a read-only
-    // handle, plus its per-slot tombstone bitmap (VACUUM-deleted
-    // slots). `None` ⇒ the index exists in the catalog but isn't a
+    // handle. `None` ⇒ the index exists in the catalog but isn't a
     // usable colbert relfile (empty / not-yet-built / wrong kind);
     // fall back to the F-1 rebuild.
-    let (handle, tombstones) = load_persistent_colbert(indexoid)?;
+    let handle = load_persistent_colbert(indexoid)?;
     if handle.is_empty() {
         // Empty persistent index: no candidates. Return an explicit
         // empty result (the index WAS used) rather than falling back
@@ -270,6 +269,7 @@ fn colbert_search_persistent(
     // tokens are never scored or returned. With no tombstones the mask
     // is all-true and the result equals the unmasked search.
     let take = per_token_k.min(handle.len()).max(1);
+    let tombstones = handle.tombstones();
     let (scores, tids) = if tombstones.is_empty() {
         handle.search(&q_flat, take)
     } else {
@@ -342,9 +342,10 @@ fn colbert_search_persistent(
 /// all of the table's docs. We confirm the colbert KIND by reading the index
 /// meta in [`load_persistent_colbert`].
 ///
-/// An invalid or partial index may lack docs, and so does one on a table
-/// with inheritance children, whose rows it does not cover. Any relation but
-/// a plain heap table has no TIDs an index could return.
+/// An invalid or partial index may lack docs, and so may one built after a
+/// HOT update this transaction does not see (`indcheckxmin`), or one on a
+/// table with inheritance children, whose rows it does not cover. Any
+/// relation but a plain heap table has no TIDs an index could return.
 ///
 /// # Safety
 /// The caller holds a lock on `heap`.
@@ -364,6 +365,8 @@ unsafe fn find_colbert_index(heap: &PgRelation, attnum: i16) -> Option<pg_sys::O
             let form = &*index.rd_index;
             (*index.rd_rel).relam == am
                 && form.indisvalid
+                && (!form.indcheckxmin
+                    || crate::index::filter::index_xmin_is_old_enough(index.as_ptr()))
                 && form.indnatts == 1
                 && form.indkey.values.as_slice(1)[0] == attnum
                 && pg_sys::RelationGetIndexPredicate(index.as_ptr()).is_null()
@@ -424,7 +427,7 @@ unsafe fn visible_versions(
 /// the read, then closes it (the cached `ReadOnlyIndex` owns copies
 /// of all the bytes it needs, so nothing borrows the relation after
 /// close).
-fn load_persistent_colbert(indexoid: pg_sys::Oid) -> Option<(cache::ScanHandle, Vec<u8>)> {
+fn load_persistent_colbert(indexoid: pg_sys::Oid) -> Option<cache::ScanHandle> {
     unsafe {
         let index_rel = pg_sys::index_open(indexoid, pg_sys::AccessShareLock as i32);
         if index_rel.is_null() {
@@ -447,19 +450,12 @@ fn load_persistent_colbert(indexoid: pg_sys::Oid) -> Option<(cache::ScanHandle, 
 unsafe fn load_persistent_colbert_inner(
     index_rel: pg_sys::Relation,
     indexoid: pg_sys::Oid,
-) -> Option<(cache::ScanHandle, Vec<u8>)> {
+) -> Option<cache::ScanHandle> {
     let meta = relfile::read_meta(index_rel)?;
     // Only a genuinely-colbert relfile with rows is usable here.
     if !meta.is_colbert() || meta.n_vectors == 0 {
         return None;
     }
-    // Per-slot tombstone bitmap (VACUUM-deleted token slots). Empty
-    // when nothing has been deleted. Read each call (it's small and
-    // can change between calls without an am_version bump path that
-    // the handle cache keys on — actually a VACUUM DOES bump
-    // am_version, but reading it here is cheap and keeps the masking
-    // correct even on a warm handle hit).
-    let tombstones = relfile::read_tombstones(index_rel, &meta);
     let relfile_node = cache::relfilenode_from_relation(index_rel);
     let version_as_i64 = meta.am_version as i64;
     let key = CacheKey {
@@ -474,45 +470,45 @@ unsafe fn load_persistent_colbert_inner(
         cache::rebase_dirty_entry(index_rel, key);
     }
     if let Some(h) = cache::scan_lookup(key, relfile_node, version_as_i64) {
-        return Some((h, tombstones));
+        return Some(h);
     }
     // Cold: read the relfile parts and build a ReadOnlyIndex. We read
     // the WHOLE index (codes/scales/ids + prepared blocked + rotation)
     // rather than the OOC cell-scoped path — colbert_search is a
     // function call, not a planner scan; the whole-load path is the
     // simplest correct reuse and the cache keeps it warm across calls.
-    let (meta, codes, scales, ids) = relfile::read_full_consistent(index_rel, &meta);
-    let stored = if meta.has_prepared_layout() {
-        // wire v8 / turbovec 1.0.0: codebook + rotation derived from
-        // (bit_width, dim); the SIMD-blocked layout is recomputed inside
-        // `from_prepared_parts`. Only the per-index TQ+ pair is read
-        // back (empty = identity today).
-        let (tqplus_shift, tqplus_scale) = relfile::read_tqplus(index_rel, &meta);
-        cache::ReadOnlyIndex::from_prepared_parts(
-            meta.bit_width as usize,
-            meta.dim as usize,
-            meta.n_vectors as usize,
-            codes,
-            scales,
-            ids,
-            tqplus_shift,
-            tqplus_scale,
-        )
-    } else {
-        cache::ReadOnlyIndex::from_parts(
-            meta.bit_width as usize,
-            meta.dim as usize,
-            meta.n_vectors as usize,
-            codes,
-            scales,
-            ids,
-        )
-    };
+    //
+    // An insert or VACUUM may have rewritten the index since `meta` was read,
+    // so size it from the meta page the rows are read with.
+    let (meta, ((codes, scales, ids), (tqplus_shift, tqplus_scale), tombstones)) =
+        relfile::read_consistent(index_rel, |m| {
+            (
+                relfile::read_rows(index_rel, m),
+                relfile::read_tqplus(index_rel, m),
+                relfile::read_tombstones(index_rel, m),
+            )
+        })?;
+    let stored = cache::ReadOnlyIndex::from_prepared_parts(
+        meta.bit_width as usize,
+        meta.dim as usize,
+        meta.n_vectors as usize,
+        codes,
+        scales,
+        ids,
+        tqplus_shift,
+        tqplus_scale,
+    )
+    .with_cells(None, tombstones);
     let bytes_per_vec = (meta.dim as usize * meta.bit_width as usize) / 8 + 4 + 64;
     let total_bytes = bytes_per_vec * (meta.n_vectors as usize).max(1);
     let version_as_i64 = meta.am_version as i64;
-    let handle = cache::scan_install(key, stored, total_bytes, relfile_node, version_as_i64);
-    Some((handle, tombstones))
+    Some(cache::scan_install(
+        key,
+        stored,
+        total_bytes,
+        relfile_node,
+        version_as_i64,
+    ))
 }
 
 /// Stage-2 token fetch for the persistent path: like [`fetch_doc_tokens`],

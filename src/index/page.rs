@@ -274,6 +274,9 @@ pub const PAYLOAD_BYTES: usize = BLCKSZ - PAGE_HEADER_BYTES;
 /// Block number convention. Block 0 is always the meta page.
 pub const META_BLKNO: u32 = 0;
 
+/// Number of chains that follow the codes chain (see `MetaPageData::tail`).
+const TAIL_CHAINS: usize = 9;
+
 /// Decoded view of the meta page.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MetaPageData {
@@ -665,27 +668,7 @@ impl MetaPageData {
             self.graph_entry_point = 0;
             return;
         }
-        let after_every_prior_chain = 1
-            + self.codes_count
-            + self.scales_count
-            + self.ids_count
-            + self.blocked_count
-            + self.rotation_count
-            + self.coarse_count
-            + self.cell_dir_count
-            + self.tombstone_count
-            // MUST include the BQ mean chain, like every other
-            // chain-offset running sum in the tree (`total_blocks`,
-            // `set_ivf_chains`, `write_tombstones_and_meta`,
-            // `write_full_inner`'s tombstone placement). `0` for every
-            // non-BQ kind, so this is a no-op today: graph + bit_width = 1
-            // is rejected by the reloption validator, so no index can
-            // currently have both chains. It is here because omitting a
-            // chain from one of these sums is THE recurring corruption bug
-            // in this codebase (v1.24.0 omitted `graph_count`; v2.6.0
-            // found three sites omitting `bq_mean_count`), and a future
-            // graph+BQ build must not have to rediscover it.
-            + self.bq_mean_count;
+        let after_every_prior_chain = self.layout_end();
         let total_bytes = offsets_bytes + neighbors_bytes;
         self.graph_first = after_every_prior_chain;
         self.graph_count = Self::byte_pages_needed(total_bytes);
@@ -725,20 +708,7 @@ impl MetaPageData {
         }
         // The IVF chains follow the rotation chain. Compute the first
         // free block after every prior chain.
-        let after_rotation = 1
-            + self.codes_count
-            + self.scales_count
-            + self.ids_count
-            + self.blocked_count
-            + self.rotation_count
-            // MUST include the BQ mean chain (`plan_bq` places it right
-            // after the ids chain, where blocked/rotation would sit for a
-            // TurboQuant index). `0` for every non-BQ kind, so a
-            // TurboQuant IVF index's layout is byte-identical to before.
-            // Omitting it would put the coarse-centroid chain ON TOP of
-            // the corpus mean for every IVF + 1-bit index — the v1.24.0
-            // corruption class exactly.
-            + self.bq_mean_count;
+        let after_rotation = self.layout_end();
         let coarse_count = Self::byte_pages_needed(coarse_bytes);
         let cell_dir_count = Self::byte_pages_needed(cell_dir_bytes);
         self.coarse_count = coarse_count;
@@ -814,18 +784,211 @@ impl MetaPageData {
     /// layout.
     #[allow(dead_code)] // exercised by tests; not yet read by relfile.rs
     pub fn total_blocks(&self) -> u32 {
-        // L-NEW-7: saturating so a corrupt meta with huge counts can't
-        // wrap to a small total (which a caller might trust as a size).
-        1u32.saturating_add(self.codes_count)
-            .saturating_add(self.scales_count)
-            .saturating_add(self.ids_count)
-            .saturating_add(self.blocked_count)
-            .saturating_add(self.rotation_count)
-            .saturating_add(self.coarse_count)
-            .saturating_add(self.cell_dir_count)
-            .saturating_add(self.tombstone_count)
-            .saturating_add(self.graph_count)
-            .saturating_add(self.bq_mean_count)
+        self.layout_end()
+    }
+
+    /// `(first, count)` of every chain behind the codes chain, in the order
+    /// they are laid out.  `count` is the number of blocks the chain owns,
+    /// which can exceed what it uses.
+    ///
+    /// This is the one list of chains: placement, the end of the layout and
+    /// the comparison of two layouts all derive from it, so a new chain is
+    /// added here and in [`Self::tail_mut`], nowhere else.
+    fn tail(&self) -> [(u32, u32); TAIL_CHAINS] {
+        let mut m = *self;
+        m.tail_mut().map(|(first, count)| (*first, *count))
+    }
+
+    fn tail_mut(&mut self) -> [(&mut u32, &mut u32); TAIL_CHAINS] {
+        [
+            (&mut self.scales_first, &mut self.scales_count),
+            (&mut self.ids_first, &mut self.ids_count),
+            (&mut self.blocked_first, &mut self.blocked_count),
+            (&mut self.rotation_first, &mut self.rotation_count),
+            (&mut self.bq_mean_first, &mut self.bq_mean_count),
+            (&mut self.coarse_first, &mut self.coarse_count),
+            (&mut self.cell_dir_first, &mut self.cell_dir_count),
+            (&mut self.graph_first, &mut self.graph_count),
+            (&mut self.tombstone_first, &mut self.tombstone_count),
+        ]
+    }
+
+    /// First block behind every chain.
+    pub(crate) fn layout_end(&self) -> u32 {
+        self.tail()
+            .iter()
+            .filter(|c| c.0 != 0)
+            .map(|c| c.0.saturating_add(c.1))
+            .fold(self.codes_count.saturating_add(1), u32::max)
+    }
+
+    /// True when every chain starts at the same block in both.
+    pub(crate) fn same_layout(&self, other: &Self) -> bool {
+        self.codes_first == other.codes_first
+            && self.tail().map(|c| c.0) == other.tail().map(|c| c.0)
+    }
+
+    /// Choose where a rewrite that replaces the layout `live` puts its
+    /// chains, so that an interrupted or crashed rewrite leaves `live`
+    /// readable.
+    ///
+    /// A rewrite writes its chains first and the meta page last, so until
+    /// then every reader still follows `live`.  It must therefore not write
+    /// on any block `live` points to, unless `in_place` says that each chain
+    /// may be rewritten where it is: the caller promises that no slot
+    /// holding a committed row changes, so that at any point in the rewrite
+    /// a reader of `live` finds the same committed rows.  Rows added at the
+    /// end are fine, because that reader stops at its own row count.
+    ///
+    /// `self` arrives as planned by `plan_with_blocked` / `plan_bq`: chains
+    /// packed right behind the codes.  Three outcomes:
+    ///
+    /// * The chains fit where they are: they keep their blocks.
+    /// * They do not, but the codes chain has room to grow: the chains
+    ///   behind it move as a group to blocks `live` does not use.
+    /// * The codes chain itself would grow over the live chains behind it:
+    ///   nothing is placed, and the return value is `live` with those chains
+    ///   moved out of the way.  The caller copies them there, commits that
+    ///   meta page, and calls again with it.
+    ///
+    /// The codes chain never moves (it always starts at block 1).  The blocks
+    /// between its end and the next chain count as its own, so the counts
+    /// still add up to the end of the layout, which is where releases before
+    /// 2.17.2 place a tombstone chain.
+    pub(crate) fn place_over(&mut self, live: &Self, in_place: bool) -> Option<Self> {
+        let old = live.tail();
+        let present = |c: &(u32, u32)| c.0 != 0 && c.1 != 0;
+        let old_start = old.iter().filter(|c| present(c)).map(|c| c.0).min()?;
+        let old_end = old
+            .iter()
+            .filter(|c| present(c))
+            .map(|c| c.0 + c.1)
+            .max()
+            .unwrap_or(old_start);
+        let want = self.tail();
+        let want_len: u32 = want.iter().filter(|c| present(c)).map(|c| c.1).sum();
+        let codes_used = Self::pages_needed(self.n_vectors, self.rows_per_codes_page);
+        // First block behind the codes chain, with its growth padding.
+        let behind_codes = 1 + self
+            .codes_count
+            .max(Self::pages_needed(live.n_vectors, live.rows_per_codes_page));
+
+        if 1 + codes_used > old_start {
+            let mut moved = *live;
+            let mut at = old_end.max(behind_codes);
+            moved.codes_count = at - 1;
+            for (i, (first, count)) in moved.tail_mut().into_iter().enumerate() {
+                if present(&old[i]) {
+                    *first = at;
+                    // Room for the new size too, so the rewrite that follows
+                    // finds its chains in place.
+                    *count = old[i].1.max(want[i].1);
+                    at += *count;
+                }
+            }
+            return Some(moved);
+        }
+
+        let gap = old_start.saturating_sub(behind_codes);
+        if in_place {
+            if let Some(firsts) = self.firsts_in_place(&old, &want, old_end) {
+                self.set_tail(&firsts, &want);
+                return None;
+            }
+        }
+
+        let mut at = if want_len <= gap {
+            behind_codes
+        } else {
+            old_end.max(behind_codes)
+        };
+        let mut firsts = [0u32; TAIL_CHAINS];
+        for (i, c) in want.iter().enumerate() {
+            if present(c) {
+                firsts[i] = at;
+                at += c.1;
+            }
+        }
+        self.set_tail(&firsts, &want);
+        None
+    }
+
+    /// The blocks of the live chains, if every chain in `want` fits there: a
+    /// chain may grow up to the next live chain, and a chain the live layout
+    /// lacks may only be added behind all of them.
+    fn firsts_in_place(
+        &self,
+        old: &[(u32, u32); TAIL_CHAINS],
+        want: &[(u32, u32); TAIL_CHAINS],
+        old_end: u32,
+    ) -> Option<[u32; TAIL_CHAINS]> {
+        let mut used = want.map(|c| c.1);
+        used[0] = Self::pages_needed(self.n_vectors, self.rows_per_scales_page).min(used[0]);
+        used[1] = Self::pages_needed(self.n_vectors, self.rows_per_ids_page).min(used[1]);
+        let mut firsts = [0u32; TAIL_CHAINS];
+        let mut end = old_end;
+        for i in 0..TAIL_CHAINS {
+            if want[i].0 == 0 || want[i].1 == 0 {
+                continue;
+            }
+            let next_live = old[i + 1..]
+                .iter()
+                .filter(|c| c.0 != 0 && c.1 != 0)
+                .map(|c| c.0)
+                .min();
+            if old[i].0 != 0 && old[i].1 != 0 {
+                if next_live.is_some_and(|n| old[i].0 + used[i] > n) {
+                    return None;
+                }
+                firsts[i] = old[i].0;
+                if next_live.is_none() {
+                    end = end.max(old[i].0 + want[i].1);
+                }
+            } else {
+                if next_live.is_some() {
+                    return None;
+                }
+                firsts[i] = end;
+                end += want[i].1;
+            }
+        }
+        Some(firsts)
+    }
+
+    /// Put the chains at `firsts` (0 = absent) and hand every block up to the
+    /// next chain to the chain before it, so the counts add up.
+    fn set_tail(&mut self, firsts: &[u32; TAIL_CHAINS], want: &[(u32, u32); TAIL_CHAINS]) {
+        self.codes_count = firsts
+            .iter()
+            .find(|f| **f != 0)
+            .map_or(self.codes_count, |f| f - 1);
+        for (i, (first, count)) in self.tail_mut().into_iter().enumerate() {
+            *first = firsts[i];
+            *count = if firsts[i] == 0 {
+                0
+            } else {
+                firsts[i + 1..]
+                    .iter()
+                    .find(|f| **f != 0)
+                    .map_or(want[i].1, |next| next - firsts[i])
+            };
+        }
+    }
+
+    /// Blocks each chain behind the codes occupies in `self` and where the
+    /// same chain sits in `to`: `(from, to, blocks)`.  Used to carry out the
+    /// move [`Self::place_over`] asks for.
+    pub(crate) fn tail_moves(&self, to: &Self) -> Vec<(u32, u32, u32)> {
+        let mut used = self.tail().map(|c| c.1);
+        used[0] = Self::pages_needed(self.n_vectors, self.rows_per_scales_page).min(used[0]);
+        used[1] = Self::pages_needed(self.n_vectors, self.rows_per_ids_page).min(used[1]);
+        self.tail()
+            .iter()
+            .zip(to.tail())
+            .zip(used)
+            .filter(|((from, _), n)| from.0 != 0 && *n != 0)
+            .map(|((from, to), n)| (from.0, to.0, n))
+            .collect()
     }
 
     /// Serialise the meta header (no PG page header) to a
@@ -2234,5 +2397,124 @@ mod tests {
             plain.total_blocks(),
             1 + plain.codes_count + plain.ids_count + plain.bq_mean_count
         );
+    }
+}
+
+#[cfg(test)]
+mod place_over_tests {
+    use super::*;
+
+    fn plan(n: u64, ivf: bool, tombstones: bool) -> MetaPageData {
+        let mut m = MetaPageData::plan(4, 768, n, 1);
+        if ivf {
+            m.set_ivf_chains(64, 64 * 768 * 4, 64 * 12);
+        }
+        if tombstones {
+            m.tombstone_first = m.layout_end();
+            m.tombstone_bytes = n.div_ceil(8);
+            m.tombstone_count = MetaPageData::byte_pages_needed(m.tombstone_bytes);
+        }
+        m
+    }
+
+    /// Blocks a reader of `m` can touch, per chain (codes first).
+    fn used(m: &MetaPageData) -> Vec<std::ops::Range<u32>> {
+        let codes = MetaPageData::pages_needed(m.n_vectors, m.rows_per_codes_page);
+        let tail = m.tail_moves(m).into_iter();
+        std::iter::once(1..1 + codes)
+            .chain(tail.map(|(from, _, n)| from..from + n))
+            .collect()
+    }
+
+    fn overlap(a: &std::ops::Range<u32>, b: &std::ops::Range<u32>) -> bool {
+        a.start < b.end && b.start < a.end
+    }
+
+    /// Carry out a rewrite of `live` to `n` rows and check every meta page
+    /// it commits: its chains do not overlap each other, and nothing written
+    /// before the commit lands on a block the previous meta page uses, except
+    /// an append at the end of the same chain.
+    fn rewrite(live: MetaPageData, mut new: MetaPageData, in_place: bool) -> MetaPageData {
+        let mut live = live;
+        for step in 0.. {
+            assert!(step < 2, "one move must be enough");
+            let moved = new.place_over(&live, in_place);
+            let target = moved.unwrap_or(new);
+            let (old, now) = (used(&live), used(&target));
+            for (i, w) in now.iter().enumerate() {
+                assert!(w.end <= target.layout_end(), "chain past the layout end");
+                for (j, other) in now.iter().enumerate() {
+                    assert!(
+                        i == j || !overlap(w, other),
+                        "{i} and {j} overlap: {target:?}"
+                    );
+                }
+                // The codes chain is rewritten in place by every rewrite.
+                let in_place = |j: usize| j == 0 && i == 0 || in_place && w.start == old[j].start;
+                for (j, o) in old.iter().enumerate() {
+                    if moved.is_some() && i == 0 {
+                        continue; // a move writes only the chains behind the codes
+                    }
+                    assert!(
+                        !overlap(w, o) || in_place(j),
+                        "writes over live chain {j}: {live:?} -> {target:?}"
+                    );
+                }
+            }
+            if moved.is_none() {
+                return new;
+            }
+            live = target;
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn a_rewrite_never_writes_over_live_chains() {
+        for ivf in [false, true] {
+            for tomb in [false, true] {
+                for in_place in [true, false] {
+                    for start in [1u64, 20, 2_000, 5_370, 100_000] {
+                        let mut live = plan(start, ivf, tomb);
+                        for add in [1u64, 1, 20, 21, 100, 5_000, 1, 60_000, 1] {
+                            live = rewrite(live, plan(live.n_vectors + add, ivf, tomb), in_place);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Chains that appear (the first tombstone bitmap) or disappear (cells
+    /// dropped by a degrading flush) between two layouts.
+    #[test]
+    fn chains_may_appear_and_disappear() {
+        let live = plan(2_000, true, false);
+        let live = rewrite(live, plan(2_010, true, true), false);
+        let mut flat = plan(2_100, false, true);
+        flat.lists = 64;
+        flat.ivf_degraded = true;
+        let live = rewrite(live, flat, true);
+        assert_eq!((live.coarse_first, live.cell_dir_first), (0, 0));
+        rewrite(live, plan(2_200, false, true), false);
+    }
+
+    /// Repeated rewrites reuse the space they vacate.
+    #[test]
+    fn space_stays_bounded() {
+        let mut live = plan(10_000, true, true);
+        let packed = live.layout_end();
+        for _ in 0..200 {
+            live = rewrite(live, plan(live.n_vectors, true, true), false);
+        }
+        assert!(
+            live.layout_end() <= 3 * packed,
+            "{} vs {packed}",
+            live.layout_end()
+        );
+        // A single-row append keeps every chain where it is.
+        let before = live;
+        let after = rewrite(live, plan(live.n_vectors + 1, true, true), true);
+        assert_eq!(used(&before)[1].start, used(&after)[1].start);
     }
 }

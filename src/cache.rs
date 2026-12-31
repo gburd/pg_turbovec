@@ -76,10 +76,52 @@ use crate::index::ivf::{CellDirectory, coarse_probe_dispatch, rotate_query};
 /// returns `None` for a read-only entry and forces that rebuild.
 pub struct ReadOnlyIndex {
     inner: TurboQuantIndex,
+    /// The IVF cells, when the index has usable ones.
+    cells: Option<Arc<Cells>>,
+    /// Bitmap of dead slots (LSB first; empty = none), of the same on-disk
+    /// state as the rows.
+    tombstones: Vec<u8>,
     /// `slot_to_id[i]` is the external id of the vector in slot `i`.
     /// The scan path translates the kernel's slot indices back to
     /// CTIDs through this `Vec` (an O(1) index, not a hash lookup).
     slot_to_id: Vec<u64>,
+}
+
+/// The cells of an IVF index, of the same on-disk state as the rows they are
+/// cached with.
+pub(crate) struct Cells {
+    /// Row-major `lists * dim` centroids, in the space the cells were
+    /// trained in.
+    pub(crate) centroids: Vec<f32>,
+    pub(crate) directory: CellDirectory,
+    pub(crate) lists: usize,
+}
+
+impl Cells {
+    /// `None` when the index must be scanned whole: it is flat, or it lost
+    /// its cells.
+    pub(crate) fn new(
+        meta: &crate::index::page::MetaPageData,
+        centroids: Vec<f32>,
+        directory: Option<CellDirectory>,
+    ) -> Option<Arc<Self>> {
+        let lists = meta.lists as usize;
+        let directory = directory?;
+        // Rows behind the directory's last cell are the append region, which
+        // every scan reads.  More rows in cells than in the index would be a
+        // mask over slots that do not exist.
+        let usable = meta.has_ivf()
+            && meta.dim > 0
+            && centroids.len() == lists * meta.dim as usize
+            && directory.total_vectors() <= meta.n_vectors;
+        usable.then(|| {
+            Arc::new(Self {
+                centroids,
+                directory,
+                lists,
+            })
+        })
+    }
 }
 
 impl ReadOnlyIndex {
@@ -126,7 +168,12 @@ impl ReadOnlyIndex {
         // Byte-identical at any thread count (turbovec's
         // `parallel_{,planes_}repack_is_byte_identical_to_serial`).
         bounded(|| inner.prepare());
-        Self { inner, slot_to_id }
+        Self {
+            inner,
+            cells: None,
+            tombstones: Vec::new(),
+            slot_to_id,
+        }
     }
 
     /// Owned-parts twin retained for the OOC/mmap cache-fill path.
@@ -202,7 +249,18 @@ impl ReadOnlyIndex {
                  `reason` column."
             )
         });
-        Self { inner, slot_to_id }
+        Self {
+            inner,
+            cells: None,
+            tombstones: Vec::new(),
+            slot_to_id,
+        }
+    }
+
+    pub(crate) fn with_cells(mut self, cells: Option<Arc<Cells>>, tombstones: Vec<u8>) -> Self {
+        self.cells = cells;
+        self.tombstones = tombstones;
+        self
     }
 
     /// Number of live vectors. Mirrors [`IdMapIndex::len`].
@@ -415,6 +473,8 @@ pub(crate) struct OocIvfIndex {
     rotation: Vec<f32>,
     /// Cell directory: each cell's `[code_offset, +n_vectors)` range.
     directory: CellDirectory,
+    /// Bitmap of dead slots (LSB first; empty = none).
+    tombstones: Vec<u8>,
     /// TQ+ calibration for the compact sub-index searches (empty =
     /// identity; a pg_turbovec index never calibrates today, so these
     /// are empty — kept so a future calibrated build round-trips).
@@ -696,6 +756,8 @@ pub(crate) struct BqIndex {
     /// Per-slot tombstone bitmap (LSB-first, bit set => dead), read once
     /// at cache-install time exactly like the graph/IVF paths.
     tombstones: Vec<u8>,
+    /// The IVF cells, when the index has usable ones.
+    cells: Option<Arc<Cells>>,
 }
 
 impl BqIndex {
@@ -714,7 +776,13 @@ impl BqIndex {
             dim,
             stride,
             tombstones,
+            cells: None,
         }
+    }
+
+    pub(crate) fn with_cells(mut self, cells: Option<Arc<Cells>>) -> Self {
+        self.cells = cells;
+        self
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -722,7 +790,11 @@ impl BqIndex {
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        self.codes.len() + self.slot_to_id.len() * 8 + self.mean.len() * 4 + self.tombstones.len()
+        let centroids = self.cells.as_ref().map_or(0, |c| c.centroids.len());
+        self.codes.len()
+            + self.slot_to_id.len() * 8
+            + (self.mean.len() + centroids) * 4
+            + self.tombstones.len()
     }
 
     fn is_dead(&self, slot: usize) -> bool {
@@ -845,6 +917,7 @@ impl OocIvfIndex {
         lists: usize,
         rotation: Vec<f32>,
         directory: CellDirectory,
+        tombstones: Vec<u8>,
         tqplus_shift: Vec<f32>,
         tqplus_scale: Vec<f32>,
         scales: Vec<f32>,
@@ -876,6 +949,7 @@ impl OocIvfIndex {
             graph,
             rotation,
             directory,
+            tombstones,
             tqplus_shift,
             tqplus_scale,
             scales,
@@ -914,8 +988,7 @@ impl OocIvfIndex {
     /// compact gapless buffer, builds a throwaway [`TurboQuantIndex`]
     /// over just those rows, runs an unmasked top-`k` search, and
     /// remaps the compact slot indices back to global slots and then
-    /// to external ids. `dead` is the per-slot tombstone bitmap
-    /// (LSB-first, bit set ⇒ slot dead, Phase E-2); tombstoned slots
+    /// to external ids. Tombstoned slots
     /// are skipped during the gather so they never enter the compact
     /// index. Returns `None` if the gather runs off the mapping
     /// (corrupt index / post-truncate race) so the caller falls back
@@ -926,9 +999,9 @@ impl OocIvfIndex {
         query: &[f32],
         k: usize,
         probed: &[u32],
-        dead: &[u8],
         allow: Option<&HashSet<u64>>,
     ) -> Option<(Vec<f32>, Vec<u64>)> {
+        let dead = self.tombstones.as_slice();
         // Collect the probed cells' contiguous slot ranges, in cell
         // order, deduping cell ids. Track the global slot of each
         // compact slot for the remap. We expand tombstoned slots out
@@ -1505,6 +1578,24 @@ impl ScanHandle {
         })
     }
 
+    /// The IVF cells cached with this handle, if it can be scanned by cell.
+    pub(crate) fn cells(&self) -> Option<Arc<Cells>> {
+        match self {
+            ScanHandle::ReadOnly(a) => a.cells.clone(),
+            ScanHandle::Bq(a) => a.cells.clone(),
+            ScanHandle::Mutable(_) | ScanHandle::Ooc(_) | ScanHandle::Graph(_) => None,
+        }
+    }
+
+    /// The bitmap of dead slots, for a handle in on-disk slot order that does
+    /// not apply it by itself.
+    pub(crate) fn tombstones(&self) -> &[u8] {
+        match self {
+            ScanHandle::ReadOnly(a) => &a.tombstones,
+            _ => &[],
+        }
+    }
+
     /// An all-live slot mask (every slot `true`) for a `ReadOnly` handle, whose
     /// slot order is the on-disk order a tombstone bitmap is indexed by; `None`
     /// for every other arm.
@@ -1879,7 +1970,7 @@ pub fn insert(
             persist: None,
         },
     );
-    enforce_cap(&mut g);
+    enforce_cap(&mut g, None);
     arc
 }
 
@@ -1909,7 +2000,7 @@ pub(crate) fn scan_install(
             persist: None,
         },
     );
-    enforce_cap(&mut g);
+    enforce_cap(&mut g, None);
     ScanHandle::ReadOnly(arc)
 }
 
@@ -1941,7 +2032,7 @@ pub(crate) fn scan_install_ooc(
             persist: None,
         },
     );
-    enforce_cap(&mut g);
+    enforce_cap(&mut g, None);
     ScanHandle::Ooc(arc)
 }
 
@@ -1968,7 +2059,7 @@ pub(crate) fn scan_install_bq(
             persist: None,
         },
     );
-    enforce_cap(&mut g);
+    enforce_cap(&mut g, None);
     ScanHandle::Bq(arc)
 }
 
@@ -1996,7 +2087,7 @@ pub(crate) fn scan_install_graph(
             persist: None,
         },
     );
-    enforce_cap(&mut g);
+    enforce_cap(&mut g, None);
     ScanHandle::Graph(arc)
 }
 
@@ -2026,7 +2117,7 @@ pub fn am_install(
             persist: Some(persist),
         },
     );
-    enforce_cap(&mut g);
+    enforce_cap(&mut g, Some(key));
     arc
 }
 
@@ -2280,12 +2371,14 @@ pub(crate) unsafe fn rebase_dirty_entry(index_relation: pg_sys::Relation, key: C
     let dim = persist.dim as usize;
     let (disk_idx, _disk_n, disk_version) =
         crate::index::insert::load_mutable_from_disk(index_relation, bit_width, dim);
+    let mut touched_ids = persist.touched_ids.clone();
+    crate::index::relfile::drop_lost_rows(index_relation, &mut touched_ids);
     let merged = {
         let snap = arc.read();
         snap.prepare();
         disk_idx.prepare();
         let stride = dim * bit_width as usize / 8;
-        let (codes, scales, ids) = crate::index::relfile::reconcile_flush_image(
+        let merged = crate::index::relfile::reconcile_flush_image(
             stride,
             disk_idx.packed_codes(),
             disk_idx.scales(),
@@ -2293,8 +2386,11 @@ pub(crate) unsafe fn rebase_dirty_entry(index_relation: pg_sys::Relation, key: C
             snap.packed_codes(),
             snap.scales(),
             snap.slot_to_id(),
-            &persist.touched_ids,
+            &touched_ids,
+            // A mutable copy is always scanned whole, so slot order is free.
+            0,
         );
+        let (codes, scales, ids) = (merged.codes, merged.scales, merged.ids);
         let n = ids.len();
         IdMapIndex::from_id_map_parts(
             bit_width as usize,
@@ -2451,23 +2547,22 @@ pub fn am_entry_variant(rel_oid: pg_sys::Oid) -> Option<&'static str> {
     fallback
 }
 
-fn enforce_cap(map: &mut HashMap<CacheKey, Entry>) {
+/// Evict least-recently-used entries until the cache fits
+/// `turbovec.cache_size_mb`.  Dirty entries stay, because they hold rows not
+/// yet written.  So does `keep`, an entry its caller is about to make dirty.
+fn enforce_cap(map: &mut HashMap<CacheKey, Entry>, keep: Option<CacheKey>) {
     let cap_mb = guc::CACHE_SIZE_MB.get();
     if cap_mb <= 0 {
-        // GUC = 0 disables caching entirely. Don't drop dirty
-        // entries — flushing them is the PreCommit hook's job.
-        map.retain(|_, e| e.dirty);
+        // GUC = 0 disables caching entirely.
+        map.retain(|k, e| e.dirty || Some(*k) == keep);
         return;
     }
     let cap = (cap_mb as usize).saturating_mul(1024 * 1024);
     let mut total: usize = map.values().map(|e| e.bytes).sum();
     while total > cap && map.len() > 1 {
-        // Find LRU entry by lowest `seq`. Skip dirty entries — they
-        // hold un-persisted mutations and can only be evicted via
-        // the xact-end callbacks.
         let lru_key = map
             .iter()
-            .filter(|(_, e)| !e.dirty)
+            .filter(|(k, e)| !e.dirty && Some(**k) != keep)
             .min_by_key(|(_, e)| e.seq)
             .map(|(k, _)| *k);
         match lru_key {

@@ -261,6 +261,7 @@ unsafe fn flush_to_relfile(
     indexrelid: pg_sys::Oid,
     idx: &turbovec::IdMapIndex,
     state: &cache::PersistState,
+    touched_ids: &[u64],
 ) -> Option<crate::index::relfile::FlushOutcome> {
     // RowExclusiveLock is sufficient — VACUUM holds
     // ShareUpdateExclusiveLock, REINDEX holds AccessExclusiveLock,
@@ -299,7 +300,7 @@ unsafe fn flush_to_relfile(
         idx.packed_codes(),
         idx.scales(),
         idx.slot_to_id(),
-        &state.touched_ids,
+        touched_ids,
         state.version as u32,
         crate::index::relfile::PreparedParts {
             // wire v8: persist only the per-index TQ+ pair (empty =
@@ -330,7 +331,7 @@ pub(crate) unsafe fn flush_to_relfile_for_test(
     idx: &turbovec::IdMapIndex,
     state: &cache::PersistState,
 ) -> Option<crate::index::relfile::FlushOutcome> {
-    flush_to_relfile(indexrelid, idx, state)
+    flush_to_relfile(indexrelid, idx, state, &state.touched_ids)
 }
 
 thread_local! {
@@ -340,6 +341,78 @@ thread_local! {
     /// this flag must be cleared in lockstep — both callbacks set it
     /// to `false` themselves so the next transaction re-registers.
     static XACT_CB_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Write every row this transaction has inserted but not yet stored to its
+/// index.  Runs at the end of the transaction, while an ERROR still aborts it.
+pub(crate) fn flush_pending() {
+    XACT_CB_REGISTERED.with(|r| r.set(false));
+    cache::discard_displaced();
+    let dirty = cache::drain_dirty();
+    if dirty.is_empty() {
+        return;
+    }
+    // PreCommit fires after the executor has popped the
+    // active snapshot. The relfile path uses raw buffer-
+    // manager calls (no SPI) so we don't need to push a
+    // snapshot here, but pushing one is harmless and keeps
+    // the hook compatible with any future SPI work that
+    // might land inside `flush_to_relfile`.
+    unsafe {
+        pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot());
+    }
+    // C-NEW-1 fix (multi-index partial-flush corruption): a
+    // guard `ereport(ERROR)` while flushing the SECOND dirty
+    // index would longjmp AFTER the FIRST index's relfile pages
+    // were already physically written (GenericXLog is not rolled
+    // back on abort), leaving index A with phantom CTIDs for
+    // never-committed rows and index B missing rows. So do a
+    // PURE validation pass over ALL dirty snapshots FIRST (no
+    // I/O, no page writes): the row-count drift + in-memory
+    // id-0/duplicate bijection are exactly the conditions a
+    // well-formed transaction could trip. If any entry is bad,
+    // abort here with ZERO physical writes done, so no index is
+    // left half-flushed. (The on-disk-dup guard inside
+    // reconcile_and_write_flush stays too, but it fires on
+    // pre-existing corruption, not on this txn's snapshot.)
+    // Where each entry goes is resolved here too, for the same
+    // reason: it reads the catalog and may raise.  What can still
+    // fail below (I/O, a cancel) leaves entries for aborted rows,
+    // which VACUUM removes as from any index.
+    let mut targets = Vec::with_capacity(dirty.len());
+    for d in &dirty {
+        let guard = d.index.read();
+        validate_flush_snapshot(d.key.rel_oid, &guard, &d.persist);
+        drop(guard);
+        targets.push(unsafe { flush_target(d.key.rel_oid, d.relfilenode) });
+    }
+    for (d, target) in dirty.iter().zip(targets) {
+        let Some(target) = target else {
+            // The index and its storage were dropped in this
+            // transaction: nothing to write, and nothing left to
+            // keep the rows for.
+            cache::clear_dirty(d.key, None);
+            continue;
+        };
+        let guard = d.index.read();
+        let outcome = unsafe {
+            let mut touched = d.persist.touched_ids.clone();
+            let rel = pg_sys::index_open(target, pg_sys::RowExclusiveLock as i32);
+            crate::index::relfile::drop_lost_rows(rel, &mut touched);
+            pg_sys::index_close(rel, pg_sys::NoLock as i32);
+            flush_to_relfile(target, &guard, &d.persist, &touched)
+        };
+        drop(guard);
+        cache::clear_dirty(d.key, outcome);
+        if target != d.key.rel_oid {
+            // The storage now belongs to another index (REPACK
+            // swapped it); its cached copies predate this write.
+            cache::invalidate(target);
+        }
+    }
+    unsafe {
+        pg_sys::PopActiveSnapshot();
+    }
 }
 
 /// Register `PreCommit` (deferred persist) and `Abort` (cache
@@ -360,67 +433,12 @@ pub(crate) fn ensure_xact_callbacks_registered() {
         // cleanly roll the user's transaction back if persistence
         // fails. The matching `Abort` callback below then evicts
         // the still-dirty entries.
-        register_xact_callback(PgXactCallbackEvent::PreCommit, || {
-            XACT_CB_REGISTERED.with(|r| r.set(false));
-            cache::discard_displaced();
-            let dirty = cache::drain_dirty();
-            if dirty.is_empty() {
-                return;
-            }
-            // PreCommit fires after the executor has popped the
-            // active snapshot. The relfile path uses raw buffer-
-            // manager calls (no SPI) so we don't need to push a
-            // snapshot here, but pushing one is harmless and keeps
-            // the hook compatible with any future SPI work that
-            // might land inside `flush_to_relfile`.
-            unsafe {
-                pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot());
-            }
-            // C-NEW-1 fix (multi-index partial-flush corruption): a
-            // guard `ereport(ERROR)` while flushing the SECOND dirty
-            // index would longjmp AFTER the FIRST index's relfile pages
-            // were already physically written (GenericXLog is not rolled
-            // back on abort), leaving index A with phantom CTIDs for
-            // never-committed rows and index B missing rows. So do a
-            // PURE validation pass over ALL dirty snapshots FIRST (no
-            // I/O, no page writes): the row-count drift + in-memory
-            // id-0/duplicate bijection are exactly the conditions a
-            // well-formed transaction could trip. If any entry is bad,
-            // abort here with ZERO physical writes done, so no index is
-            // left half-flushed. (The on-disk-dup guard inside
-            // reconcile_and_write_flush stays too, but it fires on
-            // pre-existing corruption, not on this txn's snapshot.)
-            // Where each entry goes is resolved here too, for the same
-            // reason: it reads the catalog and may raise.
-            let mut targets = Vec::with_capacity(dirty.len());
-            for d in &dirty {
-                let guard = d.index.read();
-                validate_flush_snapshot(d.key.rel_oid, &guard, &d.persist);
-                drop(guard);
-                targets.push(unsafe { flush_target(d.key.rel_oid, d.relfilenode) });
-            }
-            for (d, target) in dirty.iter().zip(targets) {
-                let Some(target) = target else {
-                    // The index and its storage were dropped in this
-                    // transaction: nothing to write, and nothing left to
-                    // keep the rows for.
-                    cache::clear_dirty(d.key, None);
-                    continue;
-                };
-                let guard = d.index.read();
-                let outcome = unsafe { flush_to_relfile(target, &*guard, &d.persist) };
-                drop(guard);
-                cache::clear_dirty(d.key, outcome);
-                if target != d.key.rel_oid {
-                    // The storage now belongs to another index (REPACK
-                    // swapped it); its cached copies predate this write.
-                    cache::invalidate(target);
-                }
-            }
-            unsafe {
-                pg_sys::PopActiveSnapshot();
-            }
-        });
+        register_xact_callback(PgXactCallbackEvent::PreCommit, flush_pending);
+        // PREPARE TRANSACTION ends the transaction in this backend, and
+        // another one may commit it, so the rows must reach the index now.
+        // If it is rolled back they are dead entries for VACUUM, as in any
+        // index.
+        register_xact_callback(PgXactCallbackEvent::PrePrepare, flush_pending);
 
         // Abort: invalidate every dirty entry so the next access in
         // this backend reloads committed state from the relfile
@@ -451,10 +469,5 @@ pub(crate) fn ensure_xact_callbacks_registered() {
                 }
             }
         });
-
-        // Parallel-worker and 2PC paths fall through unhandled
-        // (`amcanparallel = false` already prevents the former;
-        // PREPARE TRANSACTION is rare for OLTP-style bulk-insert
-        // workloads). Documented as a follow-up.
     });
 }

@@ -4,8 +4,9 @@
 # for the run (WAIT seconds at most).  Pull-request runs do not count: they
 # test a merge with main, not this commit.
 #
-# GITHUB_TOKEN is optional; without it GitHub allows 60 requests an hour, so
-# poll no faster than every two minutes.
+# API_TOKEN, a GitHub token, is optional; without it GitHub allows 60 requests
+# an hour, so poll no faster than every two minutes.  GITHUB_TOKEN will not do:
+# on a Forgejo runner it holds a Forgejo token.
 set -euo pipefail
 repo=${REPO:-gburd/pg_turbovec} wait=${WAIT:-5400} poll=${POLL:-120}
 api=${API:-https://api.github.com}
@@ -13,7 +14,7 @@ sha=$(git rev-parse HEAD)
 
 runs() {
     # The header goes through stdin, not argv, where other processes see it.
-    printf '%s' "${GITHUB_TOKEN:+Authorization: Bearer $GITHUB_TOKEN}" |
+    printf '%s' "${API_TOKEN:+Authorization: Bearer $API_TOKEN}" |
         curl -fsS --retry 3 -H @- \
             "$api/repos/$repo/actions/workflows/test.yml/runs?head_sha=$sha&per_page=100" |
         jq -r '.workflow_runs[] | select(.event != "pull_request") | "\(.conclusion // .status) \(.html_url)"'

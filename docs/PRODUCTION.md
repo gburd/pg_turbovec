@@ -1187,9 +1187,8 @@ SELECT id FROM t ORDER BY emb <=> '[1,0,0,0,0,0,0,0]'::turbovec.vector LIMIT 1;
 scales / ids chains (flat indexes), or via tombstoning (IVF indexes,
 `WITH (lists = N)` — see below):
 
-- Deletes shrink the index in place; no orphan pages.
-- A subsequent autovacuum run reclaims trailing pages via
-  `RelationTruncate` (Phase L hardening item 3).
+- The file keeps its size.  Later inserts reuse the freed pages, and
+  `REINDEX` gives them back to the file system, as for a btree.
 - The blocked-codes chain is rebuilt lazily on the first scan after
   a delete; this triggers a one-time `pack::repack` cost (~12-15s at
   10M scale) similar to a cold-scan. Subsequent scans are warm.

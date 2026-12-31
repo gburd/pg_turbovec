@@ -69,7 +69,17 @@ unsafe fn aminsert_impl(
         // NULL embeddings simply don't get indexed (matches pgvector).
         return false;
     }
+    // The rows of such an index are encoded differently: adding to it would
+    // stamp the current version on codes no scan can read.
+    let meta = relfile::read_meta(index_relation);
+    if let Some(m) = meta.filter(|m| m.is_legacy_v7() && m.n_vectors > 0) {
+        crate::index::scan::reject_legacy(&crate::index::scan::index_relname(index_relation), &m);
+    }
     let datum: pg_sys::Datum = *values;
+    if crate::index::build::is_colbert_index(index_relation) {
+        let id = pgrx::itemptr::item_pointer_to_u64(*heap_tid);
+        return insert_colbert_row(index_relation, datum, id);
+    }
     let value: Option<Vector> = pgrx::FromDatum::from_datum(datum, false);
     let Some(value) = value else {
         return false;
@@ -95,17 +105,17 @@ unsafe fn aminsert_impl(
     // (bulk-load via REINDEX, per the reloption's own guidance); this
     // is the simplest CORRECT implementation, not the fastest one --
     // matching G-2a/G-2b's whole "correctness-first" scope.
-    if let Some(meta) = relfile::read_meta(index_relation) {
-        if meta.is_graph() {
-            return insert_graph_row(index_relation, value, id);
-        }
-        if meta.is_bq() {
-            return insert_bq_row(index_relation, value, id);
-        }
+    if meta.is_some_and(|m| m.is_graph()) {
+        return insert_graph_row(index_relation, value, id);
     }
+    if meta.is_some_and(|m| m.is_bq()) {
+        return insert_bq_row(index_relation, value, id);
+    }
+    // The width the index was built with.  The reloption and the GUC behind
+    // it only describe the next build, and can change without one.
+    let bit_width = meta.map_or_else(|| options::read(index_relation).0, |m| m.bit_width.into());
 
     let normalise = guc::NORMALIZE_ON_INSERT.get();
-    let (bit_width, _, _, _, _graph) = options::read(index_relation);
 
     aminsert_relfile(
         index_relation,
@@ -260,7 +270,14 @@ pub(crate) unsafe fn load_mutable_from_disk(
             // build the index from the RETURNED fresh meta
             // (a concurrent flush/vacuum may have rewritten
             // the relfile since our `read_meta` above).
-            let (meta, codes, scales, ids) = relfile::read_full_consistent(index_relation, &meta);
+            let (meta, ((codes, scales, ids), (tqplus_shift, tqplus_scale))) =
+                relfile::read_consistent(index_relation, |m| {
+                    (
+                        relfile::read_rows(index_relation, m),
+                        relfile::read_tqplus(index_relation, m),
+                    )
+                })
+                .unwrap_or_else(|| error!("turbovec: the index has no meta page"));
             // Duplicate-id corrupt relfile: fail loudly
             // with an actionable REINDEX hint (same as the
             // read path) BEFORE turbovec rejects it with
@@ -276,9 +293,6 @@ pub(crate) unsafe fn load_mutable_from_disk(
             if meta.lists == 0 {
                 crate::index::scan::assert_ids_unique_or_reindex(index_relation, &ids);
             }
-            // wire v8: per-index TQ+ (empty = identity; a
-            // pg_turbovec index never calibrates today).
-            let (tqplus_shift, tqplus_scale) = relfile::read_tqplus(index_relation, &meta);
             let idx = IdMapIndex::from_id_map_parts(
                     meta.bit_width as usize,
                     meta.dim as usize,
@@ -473,8 +487,8 @@ unsafe fn insert_bq_row(index_relation: pg_sys::Relation, value: Vector, id: u64
     // (on the empty table) -> `INSERT` failed with "index expects 0, row has
     // N". Found on a real 1024-d corpus host, not by a unit test: every
     // in-tree BQ fixture happened to index an already-populated table.
-    let empty_unpinned = meta.dim == 0 && meta.n_vectors == 0;
-    let dim = if empty_unpinned {
+    let empty = meta.n_vectors == 0;
+    let dim = if empty && meta.dim == 0 {
         value.dim()
     } else {
         meta.dim as usize
@@ -492,7 +506,7 @@ unsafe fn insert_bq_row(index_relation: pg_sys::Relation, value: Vector, id: u64
     // the identity (a 1-row corpus mean IS that row, so every centred
     // coordinate is 0). Seed the mean from the first row so the codes stay
     // self-consistent, matching what a rebuild over one row would produce.
-    let mean = if empty_unpinned {
+    let mean = if empty {
         vec![0.0f32; dim]
     } else {
         relfile::read_bq_mean(index_relation, &meta)
@@ -513,7 +527,7 @@ unsafe fn insert_bq_row(index_relation: pg_sys::Relation, value: Vector, id: u64
         meta.rows_per_codes_page,
         meta.n_vectors,
     );
-    let mut ids = relfile::read_ids_only(index_relation, &meta);
+    let mut ids = relfile::read_ids(index_relation, &meta);
     let tombstones = relfile::read_tombstones(index_relation, &meta);
 
     // Hard guard, the same shape as the graph path's: the chains we just
@@ -603,9 +617,100 @@ unsafe fn insert_bq_row(index_relation: pg_sys::Relation, value: Vector, id: u64
         // degradation is REPORTABLE rather than silent. `0` for a flat BQ
         // index, which was never IVF and is not degraded by an insert.
         meta.lists,
+        // An overwritten slot carries this row's own TID, so no committed
+        // row lives in it.
+        /*in_place=*/
+        true,
     );
     relfile::unlock_relfile_write(index_relation);
-    crate::cache::invalidate_all();
+    // Only this index: another index's entry may hold rows this transaction
+    // has yet to write.
+    crate::cache::invalidate((*index_relation).rd_id);
+    false
+}
+
+/// `aminsert` for a ColBERT index: append one slot per token of the
+/// document, all with the document's TID.
+///
+/// Like [`insert_bq_row`], it rewrites the index under the exclusive lock at
+/// each row, so bulk loads belong before `CREATE INDEX`.  The appended slots
+/// belong to no cell, which costs nothing: `colbert_search` reads all slots.
+/// Slots an earlier document left under the same TID are tombstoned and stay
+/// so.
+unsafe fn insert_colbert_row(
+    index_relation: pg_sys::Relation,
+    datum: pg_sys::Datum,
+    id: u64,
+) -> bool {
+    let tokens: Vec<Vector> = <Vec<Option<Vector>> as pgrx::FromDatum>::from_datum(datum, false)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter(|t| t.dim() > 0)
+        .collect();
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+
+    relfile::lock_relfile_write(index_relation);
+    let meta = relfile::read_meta(index_relation)
+        .unwrap_or_else(|| error!("turbovec: the index has no meta page"));
+    let dim = if meta.n_vectors > 0 {
+        meta.dim as usize
+    } else {
+        first.dim()
+    };
+    let bit_width = usize::from(meta.bit_width);
+    if bit_width == 1 {
+        error!(
+            "turbovec: a 1-bit ColBERT index does not accept new rows; rebuild it with bit_width = 2, 3 or 4"
+        );
+    }
+    let normalise = guc::NORMALIZE_ON_INSERT.get();
+    let mut flat = Vec::with_capacity(tokens.len() * dim);
+    for token in &tokens {
+        if token.dim() != dim || dim % 8 != 0 {
+            error!(
+                "turbovec: token has {} dimensions; the index needs {dim}, a multiple of 8",
+                token.dim()
+            );
+        }
+        if normalise {
+            flat.extend(kernels::normalise_to_vec(token.as_slice()));
+        } else {
+            flat.extend_from_slice(token.as_slice());
+        }
+    }
+    let mut new = IdMapIndex::new(dim, bit_width)
+        .unwrap_or_else(|e| error!("turbovec: cannot encode the tokens: {e:?}"));
+    let slots: Vec<u64> = (0..tokens.len() as u64).collect();
+    new.add_with_ids(&flat, &slots)
+        .unwrap_or_else(|e| error!("turbovec: cannot encode the tokens: {e:?}"));
+
+    let (mut codes, mut scales, mut ids) = relfile::read_rows(index_relation, &meta);
+    codes.extend_from_slice(new.packed_codes());
+    scales.extend_from_slice(new.scales());
+    ids.resize(ids.len() + tokens.len(), id);
+    let mut tombstones = relfile::read_tombstones(index_relation, &meta);
+    if !tombstones.is_empty() {
+        tombstones.resize(ids.len().div_ceil(8), 0);
+    }
+    let (tqplus_shift, tqplus_scale) = relfile::read_tqplus(index_relation, &meta);
+    relfile::append_colbert(
+        index_relation,
+        &meta,
+        dim as u32,
+        &codes,
+        &scales,
+        &ids,
+        relfile::PreparedParts {
+            tqplus_shift: &tqplus_shift,
+            tqplus_scale: &tqplus_scale,
+        },
+        &tombstones,
+    );
+    relfile::unlock_relfile_write(index_relation);
+    crate::cache::invalidate((*index_relation).rd_id);
     false
 }
 
@@ -659,7 +764,17 @@ unsafe fn insert_graph_row(index_relation: pg_sys::Relation, value: Vector, id: 
     // `read_full` (which takes the SHARED side; same-xact share-after-
     // exclusive does not self-conflict and adds no window, since we
     // never drop the exclusive side).
-    let (codes, scales, ids) = relfile::read_full(index_relation, &meta);
+    let (codes, scales, mut ids) = relfile::read_full(index_relation, &meta);
+    let tombstones = relfile::read_tombstones(index_relation, &meta);
+    if let Some(slot) = ids.iter().position(|&i| i == id) {
+        let dead = tombstones
+            .get(slot / 8)
+            .is_some_and(|b| b >> (slot % 8) & 1 == 1);
+        if dead {
+            // The heap reused the TID of a vacuumed row.
+            ids[slot] = relfile::retired_id(slot);
+        }
+    }
     if ids.contains(&id) {
         // Matches the flat path's `IdAlreadyPresent` handling: a
         // re-insert of the same heap TID (e.g. a HOT update that
@@ -738,7 +853,6 @@ unsafe fn insert_graph_row(index_relation: pg_sys::Relation, value: Vector, id: 
             n_disk
         );
     }
-    let tombstones = relfile::read_tombstones(index_relation, &meta);
 
     // Score oracle for `insert_one_node_via_oracle`: the new row's
     // raw f32 vector against a batch of EXISTING slot ids, via the

@@ -209,11 +209,6 @@ pub(crate) struct ScanOpaque {
     /// diverged from the cell directory) — all of which use the flat
     /// `arc.search` path unchanged.
     ivf: Option<IvfScanCtx>,
-    /// v2.14.1: VACUUM tombstone bitmap for a flat scan of an index that
-    /// carries one (an IVF index degraded to a flat scan). Read once when the
-    /// flat fallback is chosen and re-applied on every iterative refill. Empty
-    /// for plain flat indexes, which swap-remove and never tombstone.
-    flat_tombstones: Vec<u8>,
     /// Phase C operator-path allowlist: the parsed `turbovec.allowlist`
     /// id-set for this scan, or `None` when the GUC is empty/unset
     /// (the unfiltered hot path — zero added work). Parsed ONCE on
@@ -232,10 +227,8 @@ pub(crate) struct ScanOpaque {
 /// probe-widening refill (IVF-3) doesn't re-read the relfile. Built
 /// once by [`ivf_setup_and_search`] on the first `amgettuple`.
 struct IvfScanCtx {
-    /// Row-major `lists * dim` coarse centroids (rotated space).
-    centroids: Vec<f32>,
-    /// The cell directory (`code_offset` + `n_vectors` per cell).
-    directory: crate::index::ivf::CellDirectory,
+    /// The cells, for a whole-index handle; an out-of-core one has its own.
+    cells: Option<std::sync::Arc<cache::Cells>>,
     /// Query already normalised + rotated into the clustering space,
     /// so a refill re-runs `coarse_probe` without re-rotating.
     q_rot: Vec<f32>,
@@ -249,12 +242,6 @@ struct IvfScanCtx {
     /// tombstoned (vacuum-deleted) slots already excluded. Rebuilt
     /// each time `probes` widens.
     mask: Vec<bool>,
-    /// Per-slot tombstone bitmap (LSB-first, bit set ⇒ slot is dead),
-    /// `ceil(n_live / 8)` bytes, or empty when no rows have been
-    /// vacuum-deleted. ANDed into every (re)built probe mask so a
-    /// tombstoned row is never scored or returned (Phase E-2). Cached
-    /// here so a probe-widening refill doesn't re-read the chain.
-    tombstones: Vec<u8>,
     /// Phase B-1/B-2: when `Some`, this is the out-of-core
     /// cell-scoped IVF index. The fine search goes through
     /// [`cache::OocIvfIndex::search_ooc`] (gather probed cells off
@@ -331,19 +318,7 @@ pub(crate) unsafe extern "C-unwind" fn ambeginscan(
             // unreadable (turbovec 1.0.0 changed the codebook/rotation
             // representation). This subsumes the old is_legacy_v1 /
             // is_legacy_v2 / is_legacy_v6 gates.
-            Some(m) if m.is_legacy_v7() && m.n_vectors > 0 => {
-                ereport!(
-                    PgLogLevel::ERROR,
-                    PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
-                    format!(
-                        "turbovec index \"{idx_name}\" uses a pre-v8 relfile layout (wire version {}); pg_turbovec 2.0.0 adopted turbovec 1.0.0's block-Hadamard rotation + TQ+ codebook and cannot read it",
-                        m.version
-                    ),
-                    format!(
-                        "Run `REINDEX INDEX {idx_name};` to rebuild it under the v8 wire format (rebuilt from the heap; there is no in-place migration). See docs/UPGRADING.md."
-                    )
-                );
-            }
+            Some(m) if m.is_legacy_v7() && m.n_vectors > 0 => reject_legacy(&idx_name, &m),
             // Phase F-2: a ColBERT / multivector token index (kind = 1)
             // has NO single-vector order-by semantics. Its opclass
             // registers no order-by operator, so the planner should
@@ -400,7 +375,6 @@ pub(crate) unsafe extern "C-unwind" fn ambeginscan(
             ivf: None,
             allow: None,
             filter: None,
-            flat_tombstones: Vec::new(),
         },
     );
 
@@ -484,7 +458,6 @@ pub(crate) unsafe extern "C-unwind" fn amrescan(
         (*opaque).n_live = 0;
         (*opaque).emitted.clear();
         (*opaque).allow = None;
-        (*opaque).flat_tombstones = Vec::new();
         return;
     }
     let order = orderbys.add(0);
@@ -515,7 +488,6 @@ pub(crate) unsafe extern "C-unwind" fn amrescan(
     (*opaque).emitted.clear();
     (*opaque).ivf = None;
     (*opaque).allow = None;
-    (*opaque).flat_tombstones = Vec::new();
 }
 
 /// `amgettuple`: on first call run the search and cache results;
@@ -565,18 +537,6 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
             // signal is `turbovec.index_is_degraded(regclass)`.
             if m.is_degraded() {
                 warn_index_degraded((*scan).indexRelation, indexrelid);
-            }
-            // v2.14.1: an index that carries a VACUUM tombstone bitmap (an
-            // IVF index, possibly degraded to a flat scan) needs it on the flat
-            // fallback too. Read it here, under the same meta read, only when
-            // the meta says one exists; plain flat indexes never pay for it.
-            // Only a DEGRADED TurboQuant IVF index scans flat while carrying a
-            // bitmap: a healthy IVF index masks tombstones on its cell path,
-            // graph and 1-bit BQ apply their own, and plain flat indexes never
-            // tombstone. Keeping it this narrow leaves every other scan
-            // byte-for-byte as in 2.14.0.
-            if m.tombstone_bytes > 0 && m.is_degraded() && !m.is_bq() && !m.is_graph() {
-                (*opaque).flat_tombstones = relfile::read_tombstones((*scan).indexRelation, &m);
             }
             (m.bit_width, m.dim, m.n_vectors, m.am_version)
         };
@@ -677,13 +637,7 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
                         // exclusive with graph/IVF by construction (the
                         // reloption validator rejects graph + 1-bit, and
                         // ambuild rejects lists + 1-bit).
-                        install_bq_index(
-                            (*scan).indexRelation,
-                            &meta,
-                            key,
-                            relfile_node,
-                            version_as_i64,
-                        )
+                        install_bq_index((*scan).indexRelation, key, relfile_node, version_as_i64)
                     } else if meta.has_graph() {
                         // Phase G-2a: a graph index is never IVF (a
                         // build never sets both), so this branch is
@@ -695,7 +649,6 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
                         // out-of-core graph path to fall back to.
                         install_graph_index(
                             (*scan).indexRelation,
-                            &meta,
                             key,
                             relfile_node,
                             version_as_i64,
@@ -716,7 +669,6 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
                     {
                         if let Some(handle) = try_install_ooc(
                             (*scan).indexRelation,
-                            &meta,
                             key,
                             relfile_node,
                             version_as_i64,
@@ -725,7 +677,6 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
                         } else {
                             install_whole_index(
                                 (*scan).indexRelation,
-                                &meta,
                                 key,
                                 relfile_node,
                                 version_as_i64,
@@ -737,7 +688,6 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
                     } else {
                         install_whole_index(
                             (*scan).indexRelation,
-                            &meta,
                             key,
                             relfile_node,
                             version_as_i64,
@@ -883,13 +833,7 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
                     (*opaque).ivf = None;
                     // v2.14.1: an IVF index degraded to a flat scan is still
                     // tombstoned by VACUUM; mask its tombstones here too.
-                    flat_search_live(
-                        &arc,
-                        &(*opaque).query,
-                        k,
-                        (*opaque).allow.as_ref(),
-                        &(*opaque).flat_tombstones,
-                    )
+                    flat_search_live(&arc, &(*opaque).query, k, (*opaque).allow.as_ref())
                 }
             }
         };
@@ -1037,6 +981,21 @@ pub(crate) unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
     drop(std::ptr::read(opaque));
 }
 
+/// Raise the error for an index written by a release before 2.0.0.
+pub(crate) fn reject_legacy(idx_name: &str, meta: &crate::index::page::MetaPageData) {
+    ereport!(
+        PgLogLevel::ERROR,
+        PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
+        format!(
+            "turbovec index \"{idx_name}\" uses a pre-v8 relfile layout (wire version {}); pg_turbovec 2.0.0 adopted turbovec 1.0.0's block-Hadamard rotation + TQ+ codebook and cannot read it",
+            meta.version
+        ),
+        format!(
+            "Run `REINDEX INDEX {idx_name};` to rebuild it under the v8 wire format (rebuilt from the heap; there is no in-place migration). See docs/UPGRADING.md."
+        )
+    );
+}
+
 /// Build and install the whole-index `ReadOnlyIndex` cache entry
 /// (the pre-Phase-B-1 behaviour: O(n) resident). Used for flat
 /// indexes, vacuum-degraded IVF, and as the IVF fallback when
@@ -1050,7 +1009,6 @@ pub(crate) unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
 #[allow(clippy::too_many_arguments)]
 unsafe fn install_whole_index(
     rel: pg_sys::Relation,
-    meta: &crate::index::page::MetaPageData,
     key: CacheKey,
     relfile_node: u32,
     version_as_i64: i64,
@@ -1058,26 +1016,19 @@ unsafe fn install_whole_index(
     dim_u32: u32,
     bit_width_u8: u8,
 ) -> cache::ScanHandle {
-    // v1.29.1 corruption fix #1 (read_rotation-window race): take the
-    // shared relfile-rewrite lock ONCE around the WHOLE install —
-    // read_full_consistent (meta + codes/scales/ids chains) AND the
-    // read_rotation below. `read_full_consistent`'s own ShareLock is
-    // re-entrant (same-xact ShareLock never self-conflicts), so
-    // nesting is safe; the point is that the rotation chain is read
-    // under the SAME held lock, so a concurrent insert-flush /
-    // vacuum-shrink can't move or truncate the rotation chain in the
-    // gap between read_full_consistent releasing its lock and
-    // read_rotation running. Before this outer bracket, that gap let
-    // read_rotation walk a truncated tail block. Released on every
-    // return path (success below; auto-released on any `error!`
-    // longjmp / abort, since the lock manager frees page locks at
-    // xact end).
-    relfile::lock_relfile_read(rel);
-    // Size the index from the RETURNED (freshly re-read) meta — NOT
-    // the caller's `meta` snapshot, which may pre-date a concurrent
-    // insert-flush / vacuum-shrink that completed between
-    // `ambeginscan`'s `read_meta` and here.
-    let (meta, codes, scales, ids) = relfile::read_full_consistent(rel, meta);
+    // Everything a scan uses must come from one state of the file, and the
+    // index is sized from the meta page it was read with, not from the
+    // caller's.
+    let (meta, ((codes, scales, ids), (tqplus_shift, tqplus_scale), cells, tombstones)) =
+        relfile::read_consistent(rel, |m| {
+            (
+                relfile::read_rows(rel, m),
+                relfile::read_tqplus(rel, m),
+                read_cells(rel, m),
+                relfile::read_tombstones(rel, m),
+            )
+        })
+        .unwrap_or_else(|| error!("turbovec: the index has no meta page"));
     let meta = &meta;
 
     // Fail loudly on a duplicate-id corrupt relfile (see
@@ -1115,7 +1066,6 @@ unsafe fn install_whole_index(
         // `from_prepared_parts`' `prepare()` (no longer persisted). Only
         // the per-index TQ+ calibration is read back (empty = identity
         // for a pg_turbovec index, which never calibrates today).
-        let (tqplus_shift, tqplus_scale) = relfile::read_tqplus(rel, meta);
         cache::ReadOnlyIndex::from_prepared_parts(
             meta.bit_width as usize,
             meta.dim as usize,
@@ -1141,13 +1091,25 @@ unsafe fn install_whole_index(
         )
     };
     let bytes_per_vec = (dim_u32 as usize * bit_width_u8 as usize) / 8 + 4 + 64;
-    let total_bytes = bytes_per_vec * (n_in_index.max(1));
-    // v1.29.1 corruption fix #1: release the outer shared rewrite
-    // lock now that meta + all chains + rotation have been read
-    // atomically. The `stored_index` above already owns copies of
-    // every byte, so nothing below still reads the relfile.
-    relfile::unlock_relfile_read(rel);
+    let total_bytes =
+        bytes_per_vec * n_in_index.max(1) + cells.as_ref().map_or(0, |c| c.centroids.len() * 4);
+    let stored_index = stored_index.with_cells(cells, tombstones);
     cache::scan_install(key, stored_index, total_bytes, relfile_node, version_as_i64)
+}
+
+/// The IVF cells `meta` describes, or `None` if the index is scanned whole.
+///
+/// # Safety
+/// Call this from [`relfile::read_consistent`].
+unsafe fn read_cells(
+    rel: pg_sys::Relation,
+    meta: &crate::index::page::MetaPageData,
+) -> Option<std::sync::Arc<cache::Cells>> {
+    cache::Cells::new(
+        meta,
+        relfile::read_coarse_centroids(rel, meta),
+        relfile::read_cell_directory(rel, meta),
+    )
 }
 
 /// Phase G-2a: build and install a RAM-resident [`cache::GraphIndex`]
@@ -1176,28 +1138,28 @@ unsafe fn install_whole_index(
 /// `AccessShareLock`.
 unsafe fn install_bq_index(
     rel: pg_sys::Relation,
-    meta: &crate::index::page::MetaPageData,
     key: CacheKey,
     relfile_node: u32,
     version_as_i64: i64,
 ) -> cache::ScanHandle {
-    relfile::lock_relfile_read(rel);
-    // Re-read the meta under the lock so the chains we read below belong
-    // to the same snapshot (see read_full_consistent's rationale).
-    let meta_consistent = relfile::read_meta(rel).unwrap_or(*meta);
-    let meta = &meta_consistent;
+    let (meta, (codes, ids, mean, tombstones, cells)) = relfile::read_consistent(rel, |m| {
+        let codes = relfile::read_chain(
+            rel,
+            m.codes_first,
+            m.stride_bytes,
+            m.rows_per_codes_page,
+            m.n_vectors,
+        );
+        (
+            codes,
+            relfile::read_ids(rel, m),
+            relfile::read_bq_mean(rel, m),
+            relfile::read_tombstones(rel, m),
+            read_cells(rel, m),
+        )
+    })
+    .unwrap_or_else(|| error!("turbovec: the index has no meta page"));
     let n = meta.n_vectors as usize;
-    let codes = relfile::read_chain(
-        rel,
-        meta.codes_first,
-        meta.stride_bytes,
-        meta.rows_per_codes_page,
-        meta.n_vectors,
-    );
-    let ids = relfile::read_ids_only(rel, meta);
-    let mean = relfile::read_bq_mean(rel, meta);
-    let tombstones = relfile::read_tombstones(rel, meta);
-    relfile::unlock_relfile_read(rel);
 
     // A BQ index without its mean cannot be queried correctly: the query
     // must be centred by the SAME vector the corpus was. Refuse rather
@@ -1210,14 +1172,13 @@ unsafe fn install_bq_index(
             "The index cannot be scanned without it. Run REINDEX INDEX on this index to rebuild it from the heap."
         );
     }
-    let bq = cache::BqIndex::new(codes, ids, mean, meta.dim as usize, tombstones);
+    let bq = cache::BqIndex::new(codes, ids, mean, meta.dim as usize, tombstones).with_cells(cells);
     let bytes = bq.bytes();
     cache::scan_install_bq(key, bq, bytes, relfile_node, version_as_i64)
 }
 
 unsafe fn install_graph_index(
     rel: pg_sys::Relation,
-    meta: &crate::index::page::MetaPageData,
     key: CacheKey,
     relfile_node: u32,
     version_as_i64: i64,
@@ -1225,12 +1186,16 @@ unsafe fn install_graph_index(
     dim_u32: u32,
     bit_width_u8: u8,
 ) -> cache::ScanHandle {
-    // v1.29.1 corruption fix #1: bracket the WHOLE graph install
-    // (read_full_consistent + read_rotation + read_graph_adjacency +
-    // read_tombstones) under ONE outer shared rewrite lock, same as
-    // install_whole_index. Released just before scan_install_graph.
-    relfile::lock_relfile_read(rel);
-    let (meta, codes, scales, ids) = relfile::read_full_consistent(rel, meta);
+    let (meta, ((codes, scales, ids), (tqplus_shift, tqplus_scale), adjacency, tombstones)) =
+        relfile::read_consistent(rel, |m| {
+            (
+                relfile::read_rows(rel, m),
+                relfile::read_tqplus(rel, m),
+                relfile::try_read_graph_adjacency(rel, m),
+                relfile::read_tombstones(rel, m),
+            )
+        })
+        .unwrap_or_else(|| error!("turbovec: the index has no meta page"));
     let meta = &meta;
     // Graph indexes are bijective (one slot per node id), so a repeat
     // is corruption. (IVF's legitimate soft-assign dups never reach
@@ -1245,7 +1210,6 @@ unsafe fn install_graph_index(
         // `from_prepared_parts`' `prepare()` (no longer persisted). Only
         // the per-index TQ+ calibration is read back (empty = identity
         // for a pg_turbovec index, which never calibrates today).
-        let (tqplus_shift, tqplus_scale) = relfile::read_tqplus(rel, meta);
         cache::ReadOnlyIndex::from_prepared_parts(
             meta.bit_width as usize,
             meta.dim as usize,
@@ -1266,15 +1230,9 @@ unsafe fn install_graph_index(
             ids,
         )
     };
-    let adjacency = relfile::read_graph_adjacency(rel, meta)
+    let adjacency = adjacency
+        .unwrap_or_else(|e| error!("turbovec relfile: corrupt graph adjacency chain: {e}"))
         .expect("install_graph_index: has_graph() was true but the adjacency chain is missing");
-    // Phase G-2b: read the per-slot tombstone bitmap ONCE at
-    // cache-install time, same as the IVF path reads it once per
-    // scan-open (`ivf_setup_and_search`). Empty when nothing has
-    // been vacuumed. A `GraphIndex` is busted out of the cache on
-    // any `am_version` bump (VACUUM bumps it), so a stale bitmap can
-    // never outlive the vacuum that produced it.
-    let tombstones = relfile::read_tombstones(rel, meta);
     let graph_index = cache::GraphIndex::new(
         std::sync::Arc::new(stored_index),
         adjacency,
@@ -1285,9 +1243,6 @@ unsafe fn install_graph_index(
     let adjacency_bytes =
         (meta.graph_offsets_bytes + meta.graph_neighbors_bytes) as usize / n_in_index.max(1);
     let total_bytes = (bytes_per_vec + adjacency_bytes) * (n_in_index.max(1));
-    // v1.29.1 corruption fix #1: release the outer shared rewrite
-    // lock; graph_index owns copies of every byte read above.
-    relfile::unlock_relfile_read(rel);
     cache::scan_install_graph(key, graph_index, total_bytes, relfile_node, version_as_i64)
 }
 
@@ -1313,17 +1268,27 @@ unsafe fn install_graph_index(
 /// least `AccessShareLock`.
 unsafe fn try_install_ooc(
     rel: pg_sys::Relation,
-    meta: &crate::index::page::MetaPageData,
     key: CacheKey,
     relfile_node: u32,
     version_as_i64: i64,
 ) -> Option<cache::ScanHandle> {
+    let (meta, (cells, (tqplus_shift, tqplus_scale), scales, ids, tombstones)) =
+        relfile::read_consistent(rel, |m| {
+            (
+                read_cells(rel, m),
+                relfile::read_tqplus(rel, m),
+                relfile::read_scales_only(rel, m),
+                relfile::read_ids(rel, m),
+                relfile::read_tombstones(rel, m),
+            )
+        })?;
+    let cache::Cells {
+        centroids: coarse_centroids,
+        directory,
+        lists,
+    } = std::sync::Arc::into_inner(cells?)?;
     let dim = meta.dim as usize;
-    let lists = meta.lists as usize;
     let n_vectors = meta.n_vectors as usize;
-    if dim == 0 || lists == 0 || n_vectors == 0 {
-        return None;
-    }
 
     // All index data is read through the buffer manager. The
     // per-query gather (`OocIvfIndex::search_ooc` ->
@@ -1340,40 +1305,20 @@ unsafe fn try_install_ooc(
     // GEMM probe (`rotate_query`) stays in the SAME rotated space the
     // per-vector codes were encoded in. See P1_PROGRESS.md
     // D-ivf-rotation.
-    let coarse_centroids = relfile::read_coarse_centroids(rel, meta);
-    if coarse_centroids.len() != lists * dim {
-        return None;
-    }
     let rotation_rc = cached_rotation_matrix(dim);
     if rotation_rc.len() != dim * dim {
         return None;
     }
     let rotation = (*rotation_rc).clone();
-    let directory = relfile::read_cell_directory(rel, meta)?;
-    // Phase Z5: the directory may partition FEWER slots than the index holds
-    // -- the difference is the append region (`aminsert` appends at the tail,
-    // outside every cell), which `probe_mask` sweeps exhaustively. MORE is
-    // still an inconsistency: rows cannot vanish from a cell without a
-    // rewrite, so a mask built from it would be wrong. Fall back to flat.
-    if directory.total_vectors() > n_vectors as u64 {
-        return None;
-    }
-
     // TQ+ calibration for the compact sub-index searches (empty =
     // identity; the inline codebook is no longer read — turbovec 1.0.0
     // derives it from (bit_width, dim)).
-    let (tqplus_shift, tqplus_scale) = relfile::read_tqplus(rel, meta);
 
     // Small per-slot tables (scales 4 B/vec, ids 8 B/vec). These are
     // O(n) but tiny next to the codes (e.g. 768 B/vec at 1536-d
     // 4-bit); keeping them resident lets the per-query gather pull
     // only the codes off the mmap. The codes chain itself is NOT
     // read here — that is what bounds the resident set.
-    let scales = relfile::read_scales_only(rel, meta);
-    let ids = relfile::read_ids_only(rel, meta);
-    if scales.len() != n_vectors || ids.len() != n_vectors {
-        return None;
-    }
     // NOTE: no duplicate-id check here — this is the out-of-core IVF
     // path (`lists > 0`), where the same id LEGITIMATELY appears in
     // multiple slots (soft-assignment across cells). Uniqueness is
@@ -1391,6 +1336,7 @@ unsafe fn try_install_ooc(
         lists,
         rotation,
         directory,
+        tombstones,
         tqplus_shift,
         tqplus_scale,
         scales,
@@ -1398,8 +1344,14 @@ unsafe fn try_install_ooc(
     );
 
     // Bounded resident-byte estimate for the LRU cap: centroids +
-    // rotation + directory + scales + ids (NOT O(n) codes).
-    let bytes = lists * dim * 4 + dim * dim * 4 + lists * 12 + n_vectors * 4 + n_vectors * 8 + 4096;
+    // rotation + directory + scales + ids + tombstones (NOT O(n) codes).
+    let bytes = lists * dim * 4
+        + dim * dim * 4
+        + lists * 12
+        + n_vectors * 4
+        + n_vectors * 8
+        + n_vectors / 8
+        + 4096;
     Some(cache::scan_install_ooc(
         key,
         ooc,
@@ -1452,24 +1404,7 @@ unsafe fn ivf_setup_and_search(
         return ivf_setup_and_search_ooc(scan, &ooc, query, k, allow, probes);
     }
 
-    let meta = relfile::read_meta((*scan).indexRelation)?;
-    if !meta.has_ivf() {
-        return None;
-    }
-    let dim = meta.dim as usize;
-    let lists = meta.lists as usize;
-    // A degraded/empty IVF index whose column dim was never pinned has
-    // `dim == 0` (issue #1): it was built WITH (lists > 0) over an empty
-    // table, so `has_ivf()` is true, but there are no cells, no
-    // rotation, and `Rotation::new(0)` would ERROR. The flat fallback
-    // handles an empty/degraded index correctly, so bail to it. (A real
-    // IVF index always has `dim > 0`; this cannot mask a healthy one.)
-    if dim == 0 {
-        return None;
-    }
-
-    // Coarse centroids + cell directory.
-    //
+    let cells = arc.cells()?;
     // SPACE: a TurboQuant index's cells were trained in the ROTATED space
     // (that is the space its fine quantizer encodes in, so coarse and
     // fine must agree), and wire v8 materializes the rotation from `dim`
@@ -1480,54 +1415,16 @@ unsafe fn ivf_setup_and_search(
     // L2-NORMALISED space and this must probe in that same space, i.e.
     // skip the rotation entirely. Rotating a BQ query here would probe
     // the wrong cells and silently collapse recall.
-    let centroids = relfile::read_coarse_centroids((*scan).indexRelation, &meta);
-    if centroids.len() != lists * dim {
-        return None;
-    }
     let is_bq = arc.is_bq();
-    let rotation = if is_bq {
-        Vec::new()
-    } else {
-        let r = cached_rotation_matrix(dim);
-        if r.len() != dim * dim {
-            return None;
-        }
-        (*r).clone()
-    };
-    let directory = relfile::read_cell_directory((*scan).indexRelation, &meta)?;
-    // Phase Z5: the directory may partition FEWER slots than are live -- the
-    // remainder is the append region, which `probe_mask` sweeps exhaustively
-    // so results stay exact. Partitioning MORE than exist is a real
-    // inconsistency (a mask built from it would address slots that are not
-    // there), so that still falls back to flat.
-    if directory.total_vectors() > n_live as u64 {
-        return None;
-    }
-
-    // Phase E-2: per-slot tombstone bitmap from VACUUM. Empty when
-    // nothing has been deleted. ANDed into the probe mask below so a
-    // vacuum-deleted (tombstoned) row is never scored or returned.
-    let tombstones = relfile::read_tombstones((*scan).indexRelation, &meta);
-
     // Coarse search: normalise + rotate the query into the clustering
     // space the build used, then pick the `probes` nearest cells.
     // The build always normalises before assigning to a cell (see
     // ivf_build_and_write), so the coarse search must normalise too,
     // regardless of turbovec.normalize_on_insert.
     //
-    // Phase G-1 scoping note: the whole-load path re-reads
-    // `centroids` fresh from the relfile on every scan-open (there is
-    // no per-backend cache of THIS struct today), so building an
-    // O(lists^2) `CentroidGraph` here per scan would not be the
-    // "build once per backend" amortised cost the plan requires --
-    // it would be pure overhead on every query. The whole-load path
-    // is also gated to comfortably-RAM-resident indexes
-    // (`turbovec.out_of_core`), i.e. the SMALL-`lists` regime where
-    // the linear scan is already cheap. G-1's graph therefore only
-    // backs the OOC path (`OocIvfIndex::coarse_probe_cells`, cached
-    // once per backend by the existing scan-install machinery), which
-    // is also the >RAM / large-`lists` regime the plan targets. This
-    // path keeps the exact linear `coarse_probe`.
+    // This path is for indexes that fit in memory, whose `lists` is small
+    // enough for a linear scan of the centroids; only the out-of-core path
+    // builds a graph over them.
     let unit = kernels::normalise_to_vec(query);
     // See the SPACE note above: no rotation for a BQ index (cells live in
     // the normalised space); `q_rot` then IS the normalised query, which
@@ -1536,16 +1433,17 @@ unsafe fn ivf_setup_and_search(
     let q_rot = if is_bq {
         unit
     } else {
-        crate::index::ivf::rotate_query(&rotation, &unit, dim)
+        crate::index::ivf::rotate_query(&cached_rotation_matrix(query.len()), &unit, query.len())
     };
-    let probes = probes.clamp(1, lists);
-    let probed = crate::index::ivf::coarse_probe(&centroids, lists, dim, &q_rot, probes);
+    let probes = probes.clamp(1, cells.lists);
+    let probed =
+        crate::index::ivf::coarse_probe(&cells.centroids, cells.lists, query.len(), &q_rot, probes);
 
     // Build the slot mask for the probed cells and run the
     // cell-restricted fine search. search_masked returns None for a
     // Mutable handle (slot order diverged) → flat fallback.
-    let mut mask = directory.probe_mask(&probed, n_live);
-    apply_tombstones(&mut mask, &tombstones);
+    let mut mask = cells.directory.probe_mask(&probed, n_live);
+    apply_tombstones(&mut mask, arc.tombstones());
     // Phase C: AND the operator-path allowlist into the probe mask
     // (alongside tombstones) BEFORE search_masked, so the blocked
     // kernel's 32-vector block-skip drops blocks with no
@@ -1554,13 +1452,11 @@ unsafe fn ivf_setup_and_search(
     apply_allowlist(&mut mask, arc, allow);
     let (scores, ids) = arc.search_masked(query, k, &mask)?;
     let ctx = IvfScanCtx {
-        centroids,
-        directory,
+        lists: cells.lists,
+        cells: Some(cells),
         q_rot,
-        lists,
         probes,
         mask,
-        tombstones,
         ooc: None,
         probed_cells: Vec::new(),
     };
@@ -1571,9 +1467,7 @@ unsafe fn ivf_setup_and_search(
 /// The [`cache::OocIvfIndex`] owns the cached centroids / directory /
 /// rotation / codebook + the relfile mmap; this coarse-probes the
 /// cells and gathers ONLY the probed cells off the mmap to score
-/// them, so the resident set stays O(probes*cell_size). The
-/// per-slot tombstone bitmap (Phase E-2) is read here (small) and
-/// applied during the gather so dead rows are never scored.
+/// them, so the resident set stays O(probes*cell_size).
 ///
 /// Returns `None` (caller falls back to the flat `arc.search` path)
 /// only on a defensive gather failure (corrupt index / post-truncate
@@ -1592,11 +1486,7 @@ unsafe fn ivf_setup_and_search_ooc(
     allow: Option<&HashSet<u64>>,
     probes: usize,
 ) -> Option<(IvfScanCtx, Vec<f32>, Vec<u64>)> {
-    let meta = relfile::read_meta((*scan).indexRelation)?;
     let lists = ooc.lists();
-    // Per-slot tombstone bitmap (small). Applied during the gather.
-    let tombstones = relfile::read_tombstones((*scan).indexRelation, &meta);
-
     // Coarse search: normalise + rotate the query, pick the probed
     // cells — IDENTICAL to the whole-load path (same coarse_probe,
     // same centroids, same rotation) so results match.
@@ -1608,20 +1498,13 @@ unsafe fn ivf_setup_and_search_ooc(
     // compact-slot mask over the gathered cells and pushes it into
     // the blocked kernel, so the block-skip applies on the OOC path
     // too — not just a post-filter).
-    let (scores, ids) =
-        ooc.search_ooc((*scan).indexRelation, query, k, &probed, &tombstones, allow)?;
+    let (scores, ids) = ooc.search_ooc((*scan).indexRelation, query, k, &probed, allow)?;
     let ctx = IvfScanCtx {
-        // Unused on the OOC path (the OOC index holds its own copies);
-        // kept empty to avoid duplicating the O(lists*dim) centroids.
-        centroids: Vec::new(),
-        directory: crate::index::ivf::CellDirectory {
-            entries: Vec::new(),
-        },
+        cells: None,
         q_rot: Vec::new(),
         lists,
         probes,
         mask: Vec::new(),
-        tombstones,
         ooc: Some(ooc.clone()),
         probed_cells: probed,
     };
@@ -1887,8 +1770,8 @@ fn flat_search_live(
     query: &[f32],
     k: usize,
     allow: Option<&HashSet<u64>>,
-    tombstones: &[u8],
 ) -> (Vec<f32>, Vec<u64>) {
+    let tombstones = arc.tombstones();
     if tombstones.iter().all(|&b| b == 0) {
         return flat_search(arc, query, k, allow);
     }
@@ -1955,7 +1838,9 @@ fn flat_search(
 #[inline]
 unsafe fn populate_batch(opaque: *mut ScanOpaque, scores: &[f32], ids: &[u64]) {
     for (s, id) in scores.iter().zip(ids.iter()) {
-        if (*opaque).emitted.contains(id) {
+        // A retired slot names no heap row.  Scans that apply the tombstone
+        // bitmap never see one; this transaction's own copy does.
+        if (*opaque).emitted.contains(id) || relfile::is_retired_id(*id) {
             continue;
         }
         (*opaque).results.push(*id);
@@ -2046,7 +1931,6 @@ unsafe fn try_refill(scan: pg_sys::IndexScanDesc, opaque: *mut ScanOpaque) -> bo
                     &(*opaque).query,
                     new_k,
                     &ctx.probed_cells,
-                    &ctx.tombstones,
                     (*opaque).allow.as_ref(),
                 )
                 .unwrap_or_else(|| (Vec::new(), Vec::new()));
@@ -2062,19 +1946,19 @@ unsafe fn try_refill(scan: pg_sys::IndexScanDesc, opaque: *mut ScanOpaque) -> bo
 
         // Widen probes (double, capped). Rebuild the mask only when
         // the probe set actually grew.
-        if can_widen {
+        if let (true, Some(cells)) = (can_widen, ctx.cells.as_ref()) {
             let new_probes = (ctx.probes.saturating_mul(2))
                 .min(max_probes)
                 .max(ctx.probes + 1);
             let probed = crate::index::ivf::coarse_probe(
-                &ctx.centroids,
+                &cells.centroids,
                 ctx.lists,
                 ctx.q_rot.len(),
                 &ctx.q_rot,
                 new_probes,
             );
-            ctx.mask = ctx.directory.probe_mask(&probed, n_live);
-            apply_tombstones(&mut ctx.mask, &ctx.tombstones);
+            ctx.mask = cells.directory.probe_mask(&probed, n_live);
+            apply_tombstones(&mut ctx.mask, arc.tombstones());
             // Phase C: re-AND the allowlist into the rebuilt mask so
             // the widened probe set stays restricted to allowed slots.
             apply_allowlist(&mut ctx.mask, &arc, (*opaque).allow.as_ref());
@@ -2091,13 +1975,7 @@ unsafe fn try_refill(scan: pg_sys::IndexScanDesc, opaque: *mut ScanOpaque) -> bo
             // returns Some; fall back to flat only if that ever
             // changes (e.g. handle swapped mid-scan).
             .unwrap_or_else(|| {
-                flat_search_live(
-                    &arc,
-                    &(*opaque).query,
-                    new_k,
-                    (*opaque).allow.as_ref(),
-                    &(*opaque).flat_tombstones,
-                )
+                flat_search_live(&arc, &(*opaque).query, new_k, (*opaque).allow.as_ref())
             });
         (*opaque).current_k = new_k;
         (*opaque).ivf = Some(ctx);
@@ -2119,13 +1997,7 @@ unsafe fn try_refill(scan: pg_sys::IndexScanDesc, opaque: *mut ScanOpaque) -> bo
     }
     let new_k = (old_k.saturating_mul(2)).min(k_ceiling).max(old_k + 1);
     let before = (*opaque).results.len();
-    let (scores, ids) = flat_search_live(
-        &arc,
-        &(*opaque).query,
-        new_k,
-        (*opaque).allow.as_ref(),
-        &(*opaque).flat_tombstones,
-    );
+    let (scores, ids) = flat_search_live(&arc, &(*opaque).query, new_k, (*opaque).allow.as_ref());
     (*opaque).current_k = new_k;
     populate_batch(opaque, &scores, &ids);
     if (*opaque).results.len() > before {

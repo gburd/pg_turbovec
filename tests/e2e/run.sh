@@ -32,6 +32,7 @@ fsync = on
 # checkpoint writes the init fork out and hides the missing WAL record.
 checkpoint_timeout = '1h'
 max_wal_size = '10GB'
+max_prepared_transactions = 5
 CONF
 start() { "$BIN/pg_ctl" -D "$PGDATA" -l "$E2E_DIR/server.log" -w start > /dev/null; }
 stop() { "$BIN/pg_ctl" -D "$PGDATA" -w stop -m "${1:-fast}" > /dev/null; }

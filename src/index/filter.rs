@@ -311,7 +311,7 @@ unsafe fn usable_btree(
 /// For an `indcheckxmin` index: true once its `pg_index` row's xmin precedes
 /// this transaction's xmin, i.e. no snapshot of ours can see rows the index
 /// was built without.  The planner applies the same test (`plancat.c`).
-unsafe fn index_xmin_is_old_enough(rel: pg_sys::Relation) -> bool {
+pub(crate) unsafe fn index_xmin_is_old_enough(rel: pg_sys::Relation) -> bool {
     let tup = (*rel).rd_indextuple;
     if tup.is_null() || (*tup).t_data.is_null() {
         return false;

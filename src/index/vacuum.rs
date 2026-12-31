@@ -25,12 +25,13 @@
 //! 3. Rewrite the meta page with the smaller `n_vectors` and a
 //!    bumped `am_version` (drives the cache freshness check in
 //!    `scan.rs`).
-//! 4. `RelationTruncate` to release trailing ids-chain pages
-//!    that the shrink left orphaned. Mid-file gaps between the
-//!    codes / scales / ids chains are left in place; the next
-//!    `write_full` (build / aminsert commit) re-packs.
 //!
-//! Cost: O(deleted) page writes + 1 meta write + 1 truncate, vs.
+//! The file keeps its size and later inserts reuse the free pages, as in a
+//! btree; REINDEX gives them back.  Truncating here would need
+//! AccessExclusiveLock, which a standby holds until the VACUUM ends, and
+//! which cannot be taken under a parallel VACUUM.
+//!
+//! Cost: O(deleted) page writes + 1 meta write, vs.
 //! the old O(total) full rewrite. WAL volume scales the same way.
 //!
 //! ## IVF indexes tombstone instead of swap-removing (Phase E-2)
@@ -99,7 +100,7 @@ unsafe fn ambulkdelete_relfile(
     // v1.29.1 corruption fix #3 (VACUUM stale-snapshot race): take
     // the EXCLUSIVE relfile-rewrite lock BEFORE reading the ids chain
     // and hold it across the ENTIRE bulkdelete (read ids -> compute
-    // dead slots -> swap-remove -> shrink -> truncate). Previously
+    // dead slots -> swap-remove -> shrink). Previously
     // VACUUM read the ids (releasing its ShareLock), computed dead
     // slots, and only THEN took the write lock for the swap — using
     // the `meta`/`dead_slots` captured before the lock. A concurrent
@@ -129,8 +130,20 @@ unsafe fn ambulkdelete_relfile(
     let ids = relfile::read_ids_only(index, &meta);
     debug_assert_eq!(ids.len() as u64, meta.n_vectors);
 
+    let tombstones = relfile::read_tombstones(index, &meta);
     let mut dead_slots: Vec<usize> = Vec::new();
     for (slot, &id) in ids.iter().enumerate() {
+        // A retired slot holds no row.  The write that retired it also set its
+        // tombstone bit, unless it was cut short in between.
+        if relfile::is_retired_id(id) {
+            if tombstones
+                .get(slot / 8)
+                .is_none_or(|b| b >> (slot % 8) & 1 == 0)
+            {
+                dead_slots.push(slot);
+            }
+            continue;
+        }
         let mut tid = pg_sys::ItemPointerData::default();
         pgrx::itemptr::u64_to_item_pointer(id, &mut tid);
         let is_dead = (cb)(&mut tid as *mut _, callback_state);
@@ -221,7 +234,7 @@ unsafe fn ambulkdelete_relfile(
     // snapshot no concurrent flush could have moved out from under
     // us. (Previously the lock was taken only HERE, after an
     // unlocked ids read.) The in-place swap-remove overwrites
-    // codes/scales/ids pages and then shrinks + truncates the meta,
+    // codes/scales/ids pages and then shrinks the meta,
     // all across many separate GenericXLog records.
     // Swap-remove, atomically per step. Each dead hole is filled by the
     // current last live slot, and the meta's `n_vectors` is lowered in
@@ -241,7 +254,7 @@ unsafe fn ambulkdelete_relfile(
     // v1.29.1 corruption fix #3: the exclusive relfile-rewrite lock is
     // held from the top of this function (across the ids read + dead-
     // slot computation), so no concurrent flush can move a slot under us.
-    let next_version = meta.am_version.saturating_add(1);
+    let mut version = meta.am_version;
     let mut alive: u64 = meta.n_vectors;
     #[cfg(any(test, feature = "pg_test"))]
     let mut steps_done: u64 = 0;
@@ -252,7 +265,10 @@ unsafe fn ambulkdelete_relfile(
         // Move `last -> s` (a no-op move when s == last) AND shrink to
         // `last` in one atomic record. `read_ids_only`/`read_chain` for
         // the next pass still see a consistent table at every point.
-        relfile::swap_remove_slot_and_shrink(index, &meta, last, s, last, next_version);
+        // Each step gets its own version: on a standby, a reader can cache
+        // the state between two of them.
+        version = version.saturating_add(1);
+        relfile::swap_remove_slot_and_shrink(index, &meta, last, s, last, version);
         alive -= 1;
         // TEST-ONLY: simulate a cancel landing mid-loop. The swap-remove
         // steps already done are durable; bail out exactly as a
@@ -309,17 +325,8 @@ unsafe fn ambulkdelete_relfile(
     // bumped `am_version` -- `swap_remove_slot_and_shrink` lowered the
     // count in the same atomic record as each move, so no separate
     // shrink write is needed (and issuing one would be a redundant WAL
-    // record). `new_n` is the final live count for the stats + truncate.
+    // record). `new_n` is the final live count for the stats.
     let new_n = alive;
-
-    // Pass 4: release trailing ids-chain pages that the shrink
-    // left orphaned. RelationTruncate emits XLOG_SMGR_TRUNCATE
-    // and is crash-safe.
-    let shrunk_meta = MetaPageData {
-        n_vectors: new_n,
-        ..meta
-    };
-    relfile::truncate_ids_tail(index, &shrunk_meta);
 
     // v1.29.1 corruption fix: shrink complete + internally
     // consistent; release the exclusive rewrite lock.

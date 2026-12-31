@@ -261,8 +261,13 @@ impl View {
             for i in 0..top_level_running {
                 running.push(*snapshot.xip.add(i));
             }
-            for i in 0..snapshot.subxcnt.max(0) as usize {
-                running.push(*snapshot.subxip.add(i));
+            // CopySnapshot() drops an overflowed array but keeps its count.
+            // Nothing is lost: a subtransaction of a running transaction is
+            // as invisible as its parent, which is in `xip`.
+            if !snapshot.subxip.is_null() {
+                for i in 0..snapshot.subxcnt.max(0) as usize {
+                    running.push(*snapshot.subxip.add(i));
+                }
             }
             View {
                 user,

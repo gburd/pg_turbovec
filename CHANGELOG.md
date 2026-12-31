@@ -4,6 +4,135 @@ All notable changes to `pg_turbovec` are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.17.2] — 2026-12-30
+
+PATCH: **several ways an index could silently miss rows, become corrupt, or
+fail are fixed, and so is a privilege escalation through `search_path`.**  No
+wire-format change (`MetaPageData::version` stays **8**) and no scoring
+change.  Upgrading needs no REINDEX, but indexes already affected do: see
+Migration.
+
+### Security
+
+- **`knn()`, `colbert_search()` and `refresh_partition_summary()` could run
+  another user's code as the caller.**  They built SQL with unqualified
+  names such as `format()`, so a user able to create functions in a schema
+  on a superuser's `search_path` could take over that superuser's session.
+  On PostgreSQL 13 and 14 every user can create objects in `public` by
+  default.  All names are now schema-qualified.
+
+### Fixed: rows missing from an index
+
+`turbovec_check` did not report any of these.
+
+- **IVF: rows inserted after a VACUUM were not found at default probes**
+  (since 2.10.0).  The heap reuses the row positions VACUUM frees, and such a
+  row was stored in the old row's cell.  It now goes to the append region,
+  which every scan reads.  Each one counts toward
+  `turbovec.ivf_max_delta_pct`, so a heavily updated IVF index falls back to
+  a flat scan, and says so, sooner than before.
+- **A write to a 1-bit index dropped the transaction's pending rows for
+  every 2-, 3- and 4-bit index** (since 2.6.0): on the same table, or on
+  another table in the same transaction.
+- **`PREPARE TRANSACTION` did not write the transaction's rows to the
+  index**, and rows of a rolled-back prepared transaction could reach it.
+- **Changing `bit_width` with `ALTER INDEX ... SET`, or
+  `turbovec.bit_width_default`, garbled an existing index at the next
+  insert.**  The width an index was built with now applies until REINDEX.
+- **`INSERT ... ON CONFLICT` that lost a race could overwrite the vector of
+  another session's row**, if VACUUM and that session reused its row
+  position before the losing transaction committed.  If nobody reused the
+  position, it left an entry no VACUUM removes.
+- **An index build skipped rows that were deleted but still visible to an
+  older snapshot**, so a transaction holding that snapshot missed them.
+- **`colbert_search()` lost a document after a HOT update**, and used partial
+  and invalid indexes, and indexes too new for the caller's snapshot.
+
+### Fixed: corruption and errors
+
+- **A commit that was cancelled, lost its connection, or was cut off by a
+  crash while writing the index could corrupt it** ("id 0 appears in more
+  than one slot").  When the index grew, it overwrote pages the previous
+  state still used.  A write now leaves those pages alone until its final
+  step.
+- **Queries on a hot standby could fail with "corrupt relfile", or crash the
+  session on a 1-bit index,** while the primary wrote to the index.
+- **Inserts failed with "cache entry vanished"** when a table's indexes
+  together exceeded `turbovec.cache_size_mb`, or with that setting at 0.
+- **Inserts into a table with a ColBERT index failed.**
+- Inserts into a graph index (deprecated) failed once the heap reused the row
+  position of a vacuumed row.
+- **SQL NULL was rejected by `COPY`, by text parameters and as a literal**,
+  so a dump of a table with a NULL vector did not restore.  This covers
+  `vector`, `halfvec`, `sparsevec` and `bitvec`.
+- `avg()` and `sum()` failed if any row was NULL; they now skip it.
+- `knn()` returned old results after an UPDATE that kept the row count.
+- `knn()` and `colbert_search()` consumed a transaction ID per call and
+  failed on a standby.
+- `max_sim_cosine()` returned `-Infinity` for an all-zero query token.
+- `nearest_partitions()` returned no `partition` column in databases
+  upgraded from before 2.5.0; the upgrade script repairs it.
+- An insert into an index built before 2.0.0 hid the error that asks for a
+  REINDEX.  It now raises that error itself.
+
+### Changed
+
+- `knn()`: a repeated call with nothing committed in between is faster (2.3 ms
+  instead of 51 ms on 1M rows of 128 dimensions), and the first call after a
+  commit is slower (75 ms with two parallel workers, 162 ms without).  Views,
+  and roles with SELECT on only some columns, are no longer cached.
+- `nearest_partitions()` and `refresh_partition_summary()` work in SQL
+  instead of loading everything into the backend: 0.7 s instead of 4.3 s
+  over 100,000 partitions of 1024 dimensions.
+- `colbert_search()`: `per_token_k` and `candidate_n` above 100,000 are
+  errors.  Parsing stops at a type's maximum dimension.
+- `turbovec.warn_on_rebuild` never had an effect and is documented as such.
+- `nearest_partitions()` raises an error for a query vector of another
+  dimension instead of comparing the common part.
+- VACUUM no longer shortens the index file, and neither does the next insert.
+  Later inserts reuse the free pages; `REINDEX` gives them back.
+- Each row inserted into a table with a ColBERT index rewrites that index
+  under an exclusive lock, so load documents before creating it.
+- The unused `thiserror` and `libc` dependencies are gone, and four
+  dependencies are updated for published advisories.
+- About 49 MB of raw benchmark logs left the repository; results and
+  summaries stay.
+
+### Known issue
+
+- A graph index (`graph = true`, deprecated since 2.5.0) loses recall as rows
+  are inserted, on this and earlier releases.  In a test on 2,000 rows, 45 of
+  200 old rows were still their own nearest match after 60 inserts, and all
+  200 after a REINDEX.  Use a flat or IVF index instead.
+
+### Testing and release process
+
+- pg_tests stop the index write after every single WAL record, for every
+  index kind, and check each committed row.
+- New end-to-end cases cover dump and restore, a standby, crash recovery per
+  index kind, churn compared with a rebuilt index, upgrades from 1.28.3 and
+  2.0.0, and CREATE INDEX CONCURRENTLY.
+- `benches/corruption-repro/churn_cancel_soak.sh` and `standby_soak.sh`.
+- CI adds clippy, an aarch64 leg, cargo-deny and shellcheck, and a release is
+  only published after a green test run on the tagged commit.
+
+### Migration
+
+`ALTER EXTENSION pg_turbovec UPDATE TO '2.17.2';`, then reconnect pooled
+sessions.  On a primary with standbys, upgrade the library on the standbys
+too.  The fixes stop new damage but do not repair old damage.  Run `REINDEX`
+on an index if any of these happened to it on an earlier release:
+
+- IVF (`lists > 0`), and rows were inserted or updated after a VACUUM.
+- 2-, 3- or 4-bit, and transactions also wrote to a table with a 1-bit index.
+- Its table was written by prepared transactions.
+- Its `bit_width` option, or `turbovec.bit_width_default`, was changed after
+  it was built.
+- `turbovec_check()` reports it as corrupt.
+- Its table takes `INSERT ... ON CONFLICT` from several sessions at once.
+- It was built before 2.0.0 and never rebuilt.  An insert on 2.x marked such an
+  index as current, so nothing reports it.
+
 ## [2.17.1] — 2026-12-08
 
 PATCH: **DDL after an insert in the same transaction no longer loses the

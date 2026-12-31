@@ -52,21 +52,6 @@ mkdb() { # mkdb <name> <create extension clause>
     q -c "DROP DATABASE IF EXISTS $1" -c "CREATE DATABASE $1"
     q -d "$1" -c "CREATE EXTENSION pg_turbovec $2"
 }
-# Differences already released; an upgrade script that repairs one removes it
-# here.  turbovec_dump_id0 (a diagnostic) entered the install script in 1.29.4
-# with no upgrade script.  The 2.4.0--2.5.0 script declares nearest_partitions
-# with another result type and PARALLEL SAFE, which its source is not.
-known() { # known <version>
-    local def="CREATE OR REPLACE FUNCTION turbovec"
-    if [ "$1" = 1.28.3 ]; then
-        echo "< $def.turbovec_dump_id0(index oid) RETURNS TABLE(slot bigint, id bigint, prev_id bigint, next_id bigint) LANGUAGE c STRICT AS '\$libdir/pg_turbovec', \$function\$turbovec_dump_id0_wrapper\$function\$"
-        echo "< function turbovec.turbovec_dump_id0(oid)"
-    fi
-    local args="parent oid, query turbovec.vector, k_partitions integer, metric text DEFAULT '<=>'::text"
-    local body="AS '\$libdir/pg_turbovec', \$function\$nearest_partitions_wrapper\$function\$"
-    echo "< $def.nearest_partitions($args) RETURNS TABLE(partition oid) LANGUAGE c STABLE STRICT $body"
-    echo "> $def.nearest_partitions($args) RETURNS SETOF oid LANGUAGE c STABLE PARALLEL SAFE STRICT $body"
-}
 failed=0
 mkdb up_fresh ""
 catalog up_fresh | LC_ALL=C sort > "$E2E_DIR/up_fresh.txt"
@@ -84,10 +69,9 @@ for f in "$base"/pg_turbovec--*.sql; do
     catalog up_old | LC_ALL=C sort > "$E2E_DIR/up_$v.txt"
     # < only in a fresh install, > only in the updated one.
     got=$(diff "$E2E_DIR/up_fresh.txt" "$E2E_DIR/up_$v.txt" | grep '^[<>]' | LC_ALL=C sort || true)
-    want=$(known "$v" | LC_ALL=C sort)
-    if [ "$got" != "$want" ]; then
-        echo "$v: updated and fresh catalogs differ (< fresh, > updated) other than as known:"
-        diff <(echo "$want") <(echo "$got") || true
+    if [ -n "$got" ]; then
+        echo "$v: updated and fresh catalogs differ (< fresh, > updated):"
+        echo "$got"
         failed=1
     fi
 done

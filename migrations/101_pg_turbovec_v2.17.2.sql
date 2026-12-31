@@ -1,0 +1,11 @@
+-- pg_turbovec v2.17.2
+--
+-- PATCH: index rows lost or misplaced after VACUUM, next to a 1-bit index,
+-- under PREPARE TRANSACTION and after a changed bit_width; index damage from
+-- an interrupted commit; a search_path hole in knn(), colbert_search() and
+-- refresh_partition_summary().  See CHANGELOG.md for the full list and for
+-- which indexes to REINDEX.
+--
+-- No wire-format change (v8).  The upgrade script re-creates two functions
+-- whose definition differed in upgraded databases; see
+-- sql/pg_turbovec--2.17.1--2.17.2.sql.

@@ -133,7 +133,7 @@ backward-compatibly (a v4 binary reads v3 indexes as flat, no
 REINDEX). Future majors should attempt to remain online-upgradable
 from the 1.x line unless the cost of doing so is prohibitive.
 
-### Current (as of v2.17.1, 2026-12-08)
+### Current (as of v2.17.2, 2026-12-30)
 
 `docs/UPGRADING.md` holds the authoritative, per-release migration matrix —
 it is updated every release and drift-check enforces that. The summary:
@@ -151,13 +151,14 @@ it is updated every release and drift-check enforces that. The summary:
 | 2.16.3      | 2.16.4 | `ALTER EXTENSION` only — no REINDEX to upgrade (REINDEX only an index already damaged; see CHANGELOG). **Savepoint rollback, cross-session visibility, unlogged crash recovery fixed** (external report): a subtransaction abort now undoes only its own pending rows; a scan rebases a dirty entry that predates the on-disk version; the init fork is WAL-logged. New `tests/e2e/` suite (real commits, two sessions, crash) in CI. No wire/SQL change. |
 | 2.16.4      | 2.17.0 | `ALTER EXTENSION` only — no REINDEX. **MINOR: filter column + cancellable IVF build.** `USING turbovec (emb, col)` + a btree on col narrows a `WHERE col = v` scan to the btree's matches (exact up to `filter_exact_max`, else masked with IVF probes/window widened by 1/selectivity); nothing stored, no writer/VACUUM/wire change. IVF coarse training polls for cancel per batch/iteration (fork carry #8 `e3d6bb5`). +7 opclasses, `last_filter_mode()`, +2 GUCs. |
 | 2.17.0      | 2.17.1 | `ALTER EXTENSION` only — no REINDEX by the upgrade. **PATCH:** the deferred commit-time flush (`xact.rs::flush_target`) skips a dropped index and follows storage another index took over in the transaction (PG19 `REPACK (CONCURRENTLY)`, ALTER COLUMN TYPE keeping the index); a dirty cache entry follows its index to copied storage (`SET TABLESPACE`); a rebuild in a rolled-back savepoint restores the pending rows. REINDEX an index that took `INSERT; SET TABLESPACE; INSERT`, or a savepoint-rolled-back REINDEX/TRUNCATE after inserts, in one transaction on 2.15.2–2.17.0. |
+| 2.17.1      | 2.17.2 | `ALTER EXTENSION`; REINDEX only indexes already damaged (list in `docs/UPGRADING.md`). **PATCH:** IVF rows on reused TIDs, 1-bit writes dropping other indexes' rows, PREPARE TRANSACTION, `bit_width` changes, interrupted commits, standby reads, `search_path` hijack. |
 
 One exception worth knowing: a **`bit_width = 1`** index created before
 v2.7.0 that took inserts after a VACUUM should be `REINDEX`ed — v2.7.0 fixed
 a tombstone-resurrection bug in the BQ insert path. 2/3/4-bit was never
 affected.
 
-### Where the project actually is (v2.17.1)
+### Where the project actually is (v2.17.2)
 
 Per-release detail lives in `CHANGELOG.md`; this section is only what an
 agent needs to orient. Do not add release blurbs here — they go stale and
@@ -240,9 +241,30 @@ forward every chain it does not own** -- tombstones included: a writer that
 plans a fresh meta page and passes `None` for a chain erases it. The
 recurring one is a **chain-offset running sum
 that omits a chain** — it has bitten four times (`graph_count` in v1.24.0,
-three sites missing `bq_mean_count` in v2.6.0, two more in v2.7.0). If you add
-a chain, grep every running sum in `page.rs` and `relfile.rs` and add it to all
-of them. Meta page is always written **LAST**, after every chain.
+three sites missing `bq_mean_count` in v2.6.0, two more in v2.7.0); since
+v2.17.2 all of them derive from `MetaPageData::tail`.
+
+**Writing the meta page last is not enough (v2.17.2).** Chains are packed
+one behind another, so when the codes chain grows, the chains behind it
+move, and new bytes land on blocks the still-current meta page points to. A
+cancel, a lost connection or a crash then leaves a corrupt index. Every
+rewrite goes through `relfile::place_chains`, which keeps off live blocks; a
+new writer must too. `MetaPageData::tail` is the one list of chains: add a
+chain there and every offset sum follows. The tests in `relfile.rs`
+(`an_interrupted_write_*`) stop a write after each WAL record; add new kinds
+to them, at sizes where the first write needs another codes page.
+
+**A TID can mean a different row later.** VACUUM frees TIDs and the heap
+reuses them. An IVF slot is tied to its cell, so a new row must never take
+over an old row's slot: `reconcile_flush_image` retires the slot
+(`retired_id`, bit 16 set) and appends the row. Anything that turns an id
+into a TID must skip `is_retired_id`.
+
+**`turbovec_check` cannot see missing or misplaced rows.** The v2.17.2 bugs
+all passed it. What catches them is asking for every row by its own vector
+at DEFAULT settings and comparing with a fresh index
+(`tests/e2e/12_churn_matches_rebuild.sh`), and, for standby and concurrency
+tests, a new connection per query, because a warm cache hides torn reads.
 
 **`am_version` is a cache key and must strictly increase on every rewrite
 that changes content.** The scan cache is keyed on `(relfilenode,
@@ -292,9 +314,8 @@ READ-ONLY.** Soft assignment repeats an external id across cells by design, so
 a flat `IdMapIndex::from_id_map_parts`, which requires
 `id_to_slot.len() == slot_to_id.len()`. The load fails before any of our code
 runs. Our `lists == 0` gate on `assert_ids_unique_or_reindex` correctly skips
-OUR check for IVF, but cannot bypass turbovec's internal requirement. The error
-text (`corrupt relfile pages: duplicate ids`) is misleading - the index is
-healthy and `turbovec_check` confirms it - and is worth fixing separately.
+OUR check for IVF, but cannot bypass turbovec's internal requirement. The
+error says that the index does not support INSERT/UPDATE.
 
 **Competitor comparisons are source reviews until measured.** The zvec review
 (`docs/PARITY_GAPS.md`) is annotated as un-benchmarked on purpose. Do not

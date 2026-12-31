@@ -91,7 +91,7 @@ impl InOutFuncs for Vector {
             .unwrap_or_else(|e| error!("vector input is not valid UTF-8: {}", e));
         match parse_vec(s) {
             Ok(v) => Vector::from_vec(v),
-            Err(msg) => error!("invalid vector input '{}': {}", s, msg),
+            Err(msg) => error!("invalid vector input '{}': {}", excerpt(s), msg),
         }
     }
 
@@ -112,7 +112,17 @@ impl InOutFuncs for Vector {
     }
 }
 
-/// Parse a `'[a, b, c]'`-formatted vector literal.
+/// The start of rejected input, for its error message: input can be up to 1 GB
+/// long, and the message goes to the client and the server log.
+pub(crate) fn excerpt(s: &str) -> String {
+    match s.char_indices().nth(64) {
+        Some((end, _)) => format!("{}...", &s[..end]),
+        None => s.to_string(),
+    }
+}
+
+/// Parse a `'[a, b, c]'`-formatted vector literal of at most [`MAX_DIM`]
+/// values.
 pub(crate) fn parse_vec(s: &str) -> Result<::std::vec::Vec<f32>, String> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -129,6 +139,9 @@ pub(crate) fn parse_vec(s: &str) -> Result<::std::vec::Vec<f32>, String> {
     }
     let mut out = Vec::with_capacity(8);
     for (i, tok) in body.split(',').enumerate() {
+        if i == MAX_DIM {
+            return Err(format!("cannot have more than {MAX_DIM} dimensions"));
+        }
         let tok = tok.trim();
         if tok.is_empty() {
             return Err(format!("empty value at position {}", i));
@@ -137,7 +150,8 @@ pub(crate) fn parse_vec(s: &str) -> Result<::std::vec::Vec<f32>, String> {
         if !v.is_finite() {
             return Err(format!(
                 "position {}: value '{}' is not a finite number",
-                i, tok
+                i,
+                excerpt(tok)
             ));
         }
         out.push(v);
@@ -169,6 +183,50 @@ mod tests {
             .unwrap();
             assert_eq!(nulls, Some(2), "{ty}");
         }
+    }
+
+    /// The message of the ERROR that evaluating `expr` raises.
+    fn error_of(expr: &str) -> String {
+        Spi::run(&format!(
+            "DO $do$ BEGIN PERFORM {expr}; PERFORM set_config('tv.err', 'no error', false); \
+             EXCEPTION WHEN OTHERS THEN PERFORM set_config('tv.err', SQLERRM, false); END $do$"
+        ))
+        .unwrap();
+        Spi::get_one("SELECT current_setting('tv.err')")
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A rejected literal is quoted only in part, so a huge one does not go
+    /// to the client and the server log in full.
+    #[pg_test]
+    fn rejected_literal_is_truncated_in_the_error() {
+        for expr in [
+            "('[' || repeat('1,', 50000) || '1]')::turbovec.vector",
+            "('[' || repeat('1,', 50000) || '1]')::turbovec.halfvec",
+            "turbovec.to_vec('[' || repeat('1,', 50000) || '1]')",
+            "('[' || repeat('9', 50000) || ']')::turbovec.vector",
+            "('[' || repeat('x', 50000) || ']')::turbovec.vector",
+            "('{' || repeat('1:1,', 50000) || '1:1}/9')::turbovec.sparsevec",
+            "('{' || repeat('x', 50000) || '}/9')::turbovec.sparsevec",
+            "('{' || repeat('x', 50000) || ':1}/9')::turbovec.sparsevec",
+            "('{1:' || repeat('x', 50000) || '}/9')::turbovec.sparsevec",
+            "('{1:1}/' || repeat('x', 50000))::turbovec.sparsevec",
+        ] {
+            let err = error_of(expr);
+            assert!(err.contains("invalid"), "{expr}: {err}");
+            assert!(err.len() < 300, "{expr}: {} bytes", err.len());
+        }
+    }
+
+    /// Parsing stops at the first value past the limit: the garbage after it
+    /// is never reached.
+    #[test]
+    fn parse_stops_at_max_dim() {
+        let ones = vec!["1"; MAX_DIM].join(",");
+        assert_eq!(parse_vec(&format!("[{ones}]")).unwrap().len(), MAX_DIM);
+        let err = parse_vec(&format!("[{ones},1,garbage]")).unwrap_err();
+        assert!(err.contains("more than 16000 dimensions"), "{err}");
     }
 
     #[test]

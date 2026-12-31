@@ -112,7 +112,11 @@ impl InOutFuncs for Halfvec {
             .unwrap_or_else(|e| error!("halfvec input is not valid UTF-8: {}", e));
         match crate::vec::parse_vec(s) {
             Ok(v) => Halfvec::from_f32_vec(v),
-            Err(msg) => error!("invalid halfvec input '{}': {}", s, msg),
+            Err(msg) => error!(
+                "invalid halfvec input '{}': {}",
+                crate::vec::excerpt(s),
+                msg
+            ),
         }
     }
 

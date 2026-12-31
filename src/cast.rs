@@ -69,7 +69,11 @@ fn vec_to_array(v: Vector) -> Vec<f32> {
 fn to_vec_text(s: &str) -> Vector {
     match crate::vec::parse_vec(s) {
         Ok(v) => Vector::from_vec(v),
-        Err(msg) => error!("to_vector: invalid input '{}': {}", s, msg),
+        Err(msg) => error!(
+            "to_vector: invalid input '{}': {}",
+            crate::vec::excerpt(s),
+            msg
+        ),
     }
 }
 

@@ -18,6 +18,8 @@ use pgrx::prelude::*;
 use pgrx::{InOutFuncs, StringInfo};
 use serde::{Deserialize, Serialize};
 
+use crate::vec::excerpt;
+
 pub const MAX_DIM: usize = 1_000_000_000;
 
 /// A `sparsevec` value.
@@ -112,7 +114,7 @@ impl InOutFuncs for Sparsevec {
             .unwrap_or_else(|e| error!("sparsevec input is not valid UTF-8: {}", e));
         match parse_sparsevec(s) {
             Ok((dim, idx, vals)) => Sparsevec::new(dim, idx, vals),
-            Err(msg) => error!("invalid sparsevec input '{}': {}", s, msg),
+            Err(msg) => error!("invalid sparsevec input '{}': {}", excerpt(s), msg),
         }
     }
 
@@ -135,6 +137,9 @@ impl InOutFuncs for Sparsevec {
 
 /// Parse the pgvector-format `'{i1:v1, i2:v2}/dim'` literal. Returns
 /// (dim, 0-based indices, values).
+///
+/// Indices are checked against `dim` and each other as they are parsed, so
+/// that the result cannot grow past `dim` elements.
 fn parse_sparsevec(s: &str) -> Result<(i32, ::std::vec::Vec<i32>, ::std::vec::Vec<f32>), String> {
     let trimmed = s.trim();
     let (body, dim_str) = trimmed
@@ -143,7 +148,7 @@ fn parse_sparsevec(s: &str) -> Result<(i32, ::std::vec::Vec<i32>, ::std::vec::Ve
     let dim: i32 = dim_str
         .trim()
         .parse()
-        .map_err(|e| format!("invalid dim '{}': {}", dim_str, e))?;
+        .map_err(|e| format!("invalid dim '{}': {}", excerpt(dim_str), e))?;
     let body = body.trim();
     let body = body
         .strip_prefix('{')
@@ -162,21 +167,41 @@ fn parse_sparsevec(s: &str) -> Result<(i32, ::std::vec::Vec<i32>, ::std::vec::Ve
         let tok = tok.trim();
         let (idx_str, val_str) = tok
             .split_once(':')
-            .ok_or_else(|| format!("expected 'idx:val' at position {}: '{}'", i, tok))?;
-        let idx_1based: i32 = idx_str
-            .trim()
-            .parse()
-            .map_err(|e| format!("position {}: invalid index '{}': {}", i, idx_str, e))?;
+            .ok_or_else(|| format!("expected 'idx:val' at position {}: '{}'", i, excerpt(tok)))?;
+        let idx_1based: i32 = idx_str.trim().parse().map_err(|e| {
+            format!(
+                "position {}: invalid index '{}': {}",
+                i,
+                excerpt(idx_str),
+                e
+            )
+        })?;
         if idx_1based < 1 {
             return Err(format!(
                 "position {}: index must be >= 1 (1-based), got {}",
                 i, idx_1based
             ));
         }
-        let val: f32 = val_str
-            .trim()
-            .parse()
-            .map_err(|e| format!("position {}: invalid value '{}': {}", i, val_str, e))?;
+        if idx_1based > dim {
+            return Err(format!(
+                "position {}: index {} is out of range 1..={}",
+                i, idx_1based, dim
+            ));
+        }
+        if indices.last().is_some_and(|prev| idx_1based - 1 <= *prev) {
+            return Err(format!(
+                "position {}: indices must be strictly increasing, got {}",
+                i, idx_1based
+            ));
+        }
+        let val: f32 = val_str.trim().parse().map_err(|e| {
+            format!(
+                "position {}: invalid value '{}': {}",
+                i,
+                excerpt(val_str),
+                e
+            )
+        })?;
         if !val.is_finite() {
             return Err(format!("position {}: non-finite value '{}'", i, val));
         }
@@ -184,4 +209,24 @@ fn parse_sparsevec(s: &str) -> Result<(i32, ::std::vec::Vec<i32>, ::std::vec::Ve
         values.push(val);
     }
     Ok((dim, indices, values))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A literal cannot hold more elements than the type can: parsing stops
+    /// at the first index that is out of range or not increasing, before the
+    /// garbage that follows it.
+    #[test]
+    fn parse_stops_at_the_first_impossible_index() {
+        let err = parse_sparsevec("{1:1,2:1,3:1,garbage}/2").unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+        let err = parse_sparsevec("{1:1,1:1,garbage}/9").unwrap_err();
+        assert!(err.contains("strictly increasing"), "{err}");
+        assert_eq!(
+            parse_sparsevec("{1:1, 3:2}/3").unwrap(),
+            (3, vec![0, 2], vec![1.0, 2.0])
+        );
+    }
 }

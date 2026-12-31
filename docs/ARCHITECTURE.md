@@ -398,7 +398,7 @@ Validation in `amoptions`:
   turbovec hard-rejects `bit_width < 2`. See `docs/ONEBIT_BQ.md`.
   It COMPOSES with `lists = N` (cell-contiguous sign
   codes + per-cell Hamming). The GUC *default*
-  (`turbovec.bit_width_default`) stays `2..=4` — BQ is opt-in, never a
+  (`turbovec.bit_width_default`) does not accept 1 — BQ is opt-in, never a
   default.
 - `dim == 0` or (`dim > 0` and `dim % 8 == 0`) — turbovec requires
   dim be a multiple of 8 internally.
@@ -723,7 +723,7 @@ search latency, and on-disk size.
    means an `O(n)` rebuild on the next search. Mitigation: batch
    deletes during VACUUM (Phase 3).
 4. **Normalisation policy.** TurboQuant assumes unit-norm inputs.
-   `turbovec.normalize_on_insert = true` (default) does the right
+   `turbovec.normalize_on_insert = on` does the right
    thing transparently. Users who turn this off and feed non-
    unit-norm vectors get measurably worse recall — we should emit a
    `NOTICE` on `CREATE INDEX` when the GUC is off.

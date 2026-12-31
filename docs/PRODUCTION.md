@@ -102,8 +102,7 @@ CREATE TABLE docs (
 -- One index per (table, column, bit_width) combo. bit_width=4 is
 -- the default and the recall/storage sweet spot for cosine. 2-bit
 -- is denser (2x smaller) but recall@10 drops 5-10 points on
--- typical embedding distributions; 8-bit gives ~1% better recall
--- at 2x the storage of 4-bit.
+-- typical embedding distributions. 4 bits is the most.
 CREATE INDEX docs_emb_idx ON docs USING turbovec
     (emb turbovec.vec_cosine_ops)
     WITH (bit_width = 4);
@@ -187,7 +186,7 @@ to it, that happens from **398 dims** up.
 Out of line, the main heap is tiny (~60 bytes/row) and each vector is a
 TOAST pointer. That matters for kNN because the turbovec index stores only
 quantized codes. For each candidate it returns (`search_k × oversample`,
-widened by `hi_dim_rerank = auto` to `min(dim, 1024)` at dim ≥ 256),
+widened by `hi_dim_rerank = auto` to 512 at the defaults for dim ≥ 256),
 PostgreSQL fetches the row and computes the exact distance from the stored
 vector. With TOAST, every one of those fetches also probes the TOAST index
 and reads the value's chunks (3 at 1024-d).
@@ -200,7 +199,7 @@ and reads the value's chunks (3 at 1024-d).
 |---|---:|---:|
 | main heap / TOAST | 6 MB / 558 MB | 782 MB / 0 |
 | kNN, `search_k = 1024` | 16.5 ms | **11.4 ms** (−4.9 µs per candidate) |
-| kNN at defaults (`search_k = 32`, `hi_dim_rerank = auto` → 1,024 candidates) | 16.5 ms | **11.4 ms** |
+| kNN at the defaults of 2.11.0 (`search_k = 32`, `hi_dim_rerank = auto` → 1,024 candidates; 512 since 2.14.0) | 16.5 ms | **11.4 ms** |
 | kNN, `search_k = 32`, `hi_dim_rerank = off` | 1.23 ms | 1.00 ms |
 | first kNN after restart + dropped OS cache (`search_k = 1024`; includes loading the index) | 2.6 s | 1.4 s |
 | `SELECT count(*), sum(id)` (seq scan, never reads the vector), cold | **38 ms** | **4,312 ms** |
@@ -440,7 +439,7 @@ combination not measured, though the vector sits inline as under `MAIN`).
 
 ## Configuration GUCs
 
-All 24 `turbovec.*` settings, with the defaults and ranges the library
+All 21 `turbovec.*` settings, with the defaults and ranges the library
 registers.  All of them can be set per session, per role, per database, or in
 `postgresql.conf`.
 
@@ -450,7 +449,7 @@ registers.  All of them can be set per session, per role, per database, or in
 | `turbovec.bit_width_default` | int | 4 | 2 to 4 | Bits per dimension for an index created without `bit_width` |
 | `turbovec.build_parallelism` | int | 0 | 0 to 128 | Index build threads; 0 = `max_parallel_maintenance_workers` + 1 |
 | `turbovec.cache_size_mb` | int | 256 | 0 to 65536 | Index cache per backend; 0 = no cache |
-| `turbovec.coarse_graph` | enum | auto | off, auto, on | IVF: find the nearest cells through a graph instead of a linear scan |
+| `turbovec.coarse_graph` | enum | auto | off, auto, on | IVF served out of core: find the nearest cells through a graph instead of a linear scan; auto = from 4096 lists up |
 | `turbovec.filter_exact_max` | int | 1024 | 0 to 10000000 | Filter column: up to this many matches are all ranked exactly |
 | `turbovec.filter_max_matches` | int | 1000000 | 1 to 2147483647 | Filter column: past this many matches the filter runs after the search |
 | `turbovec.hi_dim_rerank` | enum | auto | off, auto, on | Widen the exact rerank; auto = at 256 dimensions and up, and for 1-bit |
@@ -1361,8 +1360,7 @@ upgrade. Treat as you would for any PG cluster.
 - Confirm embeddings are normalised (`l2_normalize`) if using cosine
   distance. The TurboQuant kernel assumes unit-norm input for cosine.
 - Confirm `bit_width` is appropriate for your distribution. 4-bit is
-  the default; 8-bit gives 1-2 percentage points better recall at 2×
-  the storage cost.
+  the default and the most; fewer bits lose recall.
 
 ### Build OOMs at scale
 

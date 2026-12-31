@@ -122,8 +122,8 @@ Choices: `2` (most compressed, slight recall loss), `3`, or `4`
 
 ### 5.2 Disabling implicit normalisation
 
-TurboQuant assumes unit-norm inputs. By default we normalise both
-the corpus and the query inside `knn()`. If your upstream emits
+TurboQuant assumes unit-norm inputs. With `turbovec.normalize_on_insert` on,
+`knn()` normalises both the corpus and the query. If your upstream emits
 already-unit vectors and you want to skip the work:
 
 ```sql
@@ -172,8 +172,8 @@ GUCs with their defaults and ranges.  All of them are settable per session.  The
 shared library registers them, so preload `pg_turbovec`
 (`shared_preload_libraries`), or a `SET` before the first query is ignored.
 
-The ones that concern `knn()` and the types are `turbovec.bit_width_default`,
-`turbovec.cache_size_mb` and `turbovec.normalize_on_insert`.
+`knn()` uses `turbovec.cache_size_mb`, `turbovec.normalize_on_insert`, and
+`turbovec.scan_parallelism`.  Its bit width is an argument, not a setting.
 
 ## 9. Coexisting with pgvector
 

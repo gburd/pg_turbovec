@@ -55,197 +55,57 @@
 
 use pgrx::prelude::*;
 
-use crate::kernels;
+use crate::relation::{qualified_name, select_each};
 use crate::vec::Vector;
 
-/// Distance metric used to rank partition summaries against a query. Mirrors
-/// the three turbovec distance operators so the pruning metric matches the
-/// operator the user's `ORDER BY` uses.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Metric {
-    /// `<=>` — cosine distance (`1 - cosθ`).
-    Cosine,
-    /// `<->` — Euclidean (L2) distance.
-    L2,
-    /// `<#>` — negative inner product.
-    NegInnerProduct,
-}
-
-impl Metric {
-    /// Parse the operator-name / short-name form a user passes. Case- and
-    /// whitespace-insensitive. Accepts both the operator glyph and a word.
-    pub fn parse(s: &str) -> Option<Metric> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "<=>" | "cosine" | "cos" => Some(Metric::Cosine),
-            "<->" | "l2" | "euclidean" => Some(Metric::L2),
-            "<#>" | "ip" | "inner_product" | "neg_ip" => Some(Metric::NegInnerProduct),
-            _ => None,
-        }
-    }
-
-    /// Score `query` against one summary `centroid`. Lower is nearer for all
-    /// three (negative inner product makes IP a "lower-is-nearer" key, same
-    /// as the `<#>` operator).
-    #[inline]
-    fn distance(self, query: &[f32], centroid: &[f32]) -> f64 {
-        match self {
-            Metric::Cosine => kernels::cosine_distance(query, centroid),
-            Metric::L2 => kernels::l2_sq(query, centroid).sqrt(),
-            Metric::NegInnerProduct => -kernels::dot(query, centroid),
-        }
+/// The distance operator a `metric` argument names, as a glyph or a word.
+fn distance_operator(metric: &str) -> &'static str {
+    match metric.trim().to_ascii_lowercase().as_str() {
+        "<=>" | "cosine" | "cos" => "<=>",
+        "<->" | "l2" | "euclidean" => "<->",
+        "<#>" | "ip" | "inner_product" | "neg_ip" => "<#>",
+        _ => error!(
+            "turbovec.nearest_partitions: unknown metric '{metric}' (use '<=>', '<->', or '<#>')"
+        ),
     }
 }
 
-/// Pure ranking core (load-independent, unit-tested). Given a query and a
-/// list of `(key, centroid)` partition summaries, return the keys of the
-/// `k` nearest summaries in ascending-distance order.
-///
-/// `key` is generic so this is testable with plain integers and reusable
-/// with partition OIDs. Ties break toward the lower key (via a stable sort
-/// on distance followed by the input order), so the result is deterministic.
-/// NaN distances (e.g. cosine against a zero centroid) sort last.
-///
-/// Cost `O(N·dim + N·log N)` in the partition count `N` — a flat scan over
-/// the summaries. At N ≈ 100k summaries × ~1k dim this is a few million
-/// f32 ops, single-digit milliseconds, and turns the `O(N)` executor
-/// fan-out into an `O(Kp)` one. A sublinear centroid-graph over the
-/// summaries (reusing `ivf::CentroidGraph`) is the documented follow-up if
-/// even this flat scan becomes the bottleneck.
-pub fn rank_nearest<K: Copy>(
-    query: &[f32],
-    summaries: &[(K, Vec<f32>)],
-    k: usize,
-    metric: Metric,
-) -> Vec<K> {
-    if k == 0 || summaries.is_empty() {
-        return Vec::new();
+/// The child partitions of a partitioned table, locked.
+fn child_partitions(parent: pg_sys::Oid) -> Vec<pg_sys::Oid> {
+    unsafe {
+        let lock = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+        let children = pg_sys::find_inheritance_children(parent, lock);
+        (0..pg_sys::list_length(children))
+            .map(|i| pg_sys::list_nth_oid(children, i))
+            .collect()
     }
-    let mut scored: Vec<(f64, usize)> = summaries
-        .iter()
-        .enumerate()
-        .map(|(i, (_, c))| (metric.distance(query, c), i))
-        .collect();
-    // Ascending distance; NaN sorts last; ties break toward earlier input
-    // (lower index) for determinism.
-    scored.sort_by(|a, b| match (a.0.is_nan(), b.0.is_nan()) {
-        (true, true) => a.1.cmp(&b.1),
-        (true, false) => std::cmp::Ordering::Greater,
-        (false, true) => std::cmp::Ordering::Less,
-        (false, false) => {
-            a.0.partial_cmp(&b.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.1.cmp(&b.1))
-        }
-    });
-    scored
-        .into_iter()
-        .take(k)
-        .map(|(_, i)| summaries[i].0)
-        .collect()
 }
 
-/// Resolve a parent partitioned table's child partitions to
-/// `(child_oid, child_regclass_text)` pairs. Errors if `parent` is not a
-/// partitioned table (no children in `pg_inherits`).
-fn child_partitions(parent: pg_sys::Oid) -> Vec<(pg_sys::Oid, String)> {
-    let mut out: Vec<(pg_sys::Oid, String)> = Vec::new();
-    Spi::connect(|client| {
-        let rows = client
-            .select(
-                "SELECT c.oid::oid, format('%I.%I', n.nspname, c.relname) \
-                 FROM pg_inherits i \
-                 JOIN pg_class c ON c.oid = i.inhrelid \
-                 JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE i.inhparent = $1 \
-                 ORDER BY c.relname",
-                None,
-                &[parent.into()],
-            )
-            .unwrap_or_else(|e| error!("turbovec.partition: SPI failed: {e}"));
-        for row in rows {
-            let oid: Option<pg_sys::Oid> = row.get(1).ok().flatten();
-            let name: Option<String> = row.get(2).ok().flatten();
-            if let (Some(oid), Some(name)) = (oid, name) {
-                out.push((oid, name));
-            }
-        }
-    });
-    out
-}
-
-/// Compute the mean vector (partition summary) of `vec_col` over one child
-/// partition, in ORIGINAL space, via SPI. Returns `None` for an empty
-/// partition (no rows) — such a partition has no summary and is never
-/// selected. Skips NULL / wrong-dim / non-finite rows.
-fn partition_mean(child_qualified: &str, vec_col: &str, expected_dim: usize) -> Option<Vec<f32>> {
+/// The dimension of `vec_col`, from one non-null row, or `None` if there is
+/// no such row.
+fn infer_dim(parent: pg_sys::Oid, vec_col: &str) -> Option<i32> {
+    let table = qualified_name(parent);
     let vec_q = pgrx::spi::quote_identifier(vec_col);
-    let sql = format!(
-        "SELECT ({vec_q})::turbovec.vector::real[] \
-         FROM {child_qualified} \
-         WHERE ({vec_q}) IS NOT NULL"
+    let mut dim = None;
+    select_each(
+        &format!(
+            "SELECT turbovec.vector_dims(({vec_q})::turbovec.vector) FROM {table} \
+             WHERE ({vec_q}) IS NOT NULL LIMIT 1"
+        ),
+        &[],
+        |row| dim = unsafe { row.get::<i32>(1) },
     );
-    let mut acc: Vec<f64> = Vec::new();
-    let mut n: u64 = 0;
-    Spi::connect(|client| {
-        let rows = client
-            .select(&sql, None, &[])
-            .unwrap_or_else(|e| error!("turbovec.partition: SPI select failed: {e}"));
-        for row in rows {
-            let arr: Option<Vec<Option<f32>>> = row.get(1).ok().flatten();
-            let Some(arr) = arr else { continue };
-            if arr.len() != expected_dim {
-                continue;
-            }
-            if acc.is_empty() {
-                acc = vec![0.0; expected_dim];
-            }
-            let mut ok = true;
-            for (a, v) in acc.iter_mut().zip(arr.iter()) {
-                match v {
-                    Some(x) if x.is_finite() => *a += f64::from(*x),
-                    _ => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if ok {
-                n += 1;
-            }
-        }
-    });
-    if n == 0 {
-        return None;
-    }
-    Some(acc.iter().map(|a| (*a / n as f64) as f32).collect())
-}
-
-/// Infer the vector dimension of `vec_col` on a parent/child by reading one
-/// non-null row. Returns 0 if the table is empty (caller handles).
-fn infer_dim(parent: pg_sys::Oid, vec_col: &str) -> usize {
-    let qualified: Option<String> = Spi::get_one_with_args(
-        "SELECT format('%I.%I', n.nspname, c.relname) \
-         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-         WHERE c.oid = $1",
-        &[parent.into()],
-    )
-    .ok()
-    .flatten();
-    let Some(qualified) = qualified else {
-        return 0;
-    };
-    let vec_q = pgrx::spi::quote_identifier(vec_col);
-    let sql = format!(
-        "SELECT turbovec.vector_dims({vec_q}) FROM {qualified} \
-         WHERE ({vec_q}) IS NOT NULL LIMIT 1"
-    );
-    Spi::get_one::<i32>(&sql).ok().flatten().unwrap_or(0) as usize
+    dim
 }
 
 /// `turbovec.refresh_partition_summary(parent regclass, vec_col text)` —
 /// (re)compute the per-partition summary (mean vector in original space) for
 /// every child partition of `parent` and upsert it into
 /// `turbovec.partition_summary`. Returns the number of partitions summarized.
+///
+/// An empty partition gets no summary and is never selected. Rows whose
+/// vector is NULL or has another dimension than the table's first one are
+/// left out of the mean.
 ///
 /// Call this once after bulk-loading + building the per-partition indexes,
 /// and again after a partition's contents change materially (the summary is
@@ -257,12 +117,11 @@ fn infer_dim(parent: pg_sys::Oid, vec_col: &str) -> usize {
 /// ```
 #[pg_extern]
 fn refresh_partition_summary(parent: pg_sys::Oid, vec_col: &str) -> i64 {
-    let dim = infer_dim(parent, vec_col);
-    if dim == 0 {
+    let Some(dim) = infer_dim(parent, vec_col) else {
         error!(
             "turbovec.refresh_partition_summary: parent table is empty or has no non-null {vec_col} rows"
         );
-    }
+    };
     let children = child_partitions(parent);
     if children.is_empty() {
         error!(
@@ -272,51 +131,34 @@ fn refresh_partition_summary(parent: pg_sys::Oid, vec_col: &str) -> i64 {
     // Clear this parent's existing summary rows first, so removed partitions
     // don't linger.
     Spi::run_with_args(
-        "DELETE FROM turbovec.partition_summary WHERE parent = $1",
+        "DELETE FROM turbovec.partition_summary WHERE parent OPERATOR(pg_catalog.=) $1",
         &[parent.into()],
     )
     .unwrap_or_else(|e| error!("turbovec.refresh_partition_summary: delete failed: {e}"));
 
-    let mut count: i64 = 0;
-    for (child_oid, child_qualified) in &children {
-        let Some(mean) = partition_mean(child_qualified, vec_col, dim) else {
-            continue; // empty partition — no summary
-        };
-        let centroid = Vector::from_vec(mean);
-        Spi::run_with_args(
-            "INSERT INTO turbovec.partition_summary (parent, partition, centroid) \
-             VALUES ($1, $2, $3)",
-            &[parent.into(), (*child_oid).into(), centroid.into()],
-        )
-        .unwrap_or_else(|e| error!("turbovec.refresh_partition_summary: insert failed: {e}"));
-        count += 1;
+    let vector = format!(
+        "({})::turbovec.vector",
+        pgrx::spi::quote_identifier(vec_col)
+    );
+    let mut count = 0;
+    for child in children {
+        let inserted = Spi::connect_mut(|client| {
+            let sql = format!(
+                "INSERT INTO turbovec.partition_summary (parent, partition, centroid) \
+                 SELECT $1, $2, s.mean \
+                 FROM  (SELECT turbovec.avg({vector}) AS mean FROM {} \
+                        WHERE turbovec.vector_dims({vector}) OPERATOR(pg_catalog.=) $3) AS s \
+                 WHERE s.mean IS NOT NULL",
+                qualified_name(child)
+            );
+            client
+                .update(&sql, None, &[parent.into(), child.into(), dim.into()])
+                .map(|result| result.len())
+        });
+        count += inserted
+            .unwrap_or_else(|e| error!("turbovec.refresh_partition_summary: insert failed: {e}"));
     }
-    count
-}
-
-/// Load `(partition_oid, centroid)` summary rows for a parent from the
-/// catalog table.
-fn load_summaries(parent: pg_sys::Oid) -> Vec<(pg_sys::Oid, Vec<f32>)> {
-    let mut out: Vec<(pg_sys::Oid, Vec<f32>)> = Vec::new();
-    Spi::connect(|client| {
-        let rows = client
-            .select(
-                "SELECT partition::oid, centroid::real[] \
-                 FROM turbovec.partition_summary WHERE parent = $1",
-                None,
-                &[parent.into()],
-            )
-            .unwrap_or_else(|e| error!("turbovec.partition: summary load failed: {e}"));
-        for row in rows {
-            let oid: Option<pg_sys::Oid> = row.get(1).ok().flatten();
-            let arr: Option<Vec<Option<f32>>> = row.get(2).ok().flatten();
-            if let (Some(oid), Some(arr)) = (oid, arr) {
-                let c: Vec<f32> = arr.into_iter().map(|v| v.unwrap_or(f32::NAN)).collect();
-                out.push((oid, c));
-            }
-        }
-    });
-    out
+    count as i64
 }
 
 /// `turbovec.nearest_partitions(parent regclass, query vector, k_partitions int,
@@ -327,6 +169,9 @@ fn load_summaries(parent: pg_sys::Oid) -> Vec<(pg_sys::Oid, Vec<f32>)> {
 ///
 /// `metric` must match the operator the kNN query uses (`<=>` cosine,
 /// `<->` L2, `<#>` inner product); default cosine.
+///
+/// Costs one distance per partition of `parent`, which replaces the
+/// executor's fan-out to all of them.
 ///
 /// ```ignore
 /// SELECT turbovec.nearest_partitions('docs'::regclass, $q, 8);
@@ -343,28 +188,28 @@ fn nearest_partitions(
     if k_partitions <= 0 {
         error!("turbovec.nearest_partitions: k_partitions must be positive");
     }
-    let metric = Metric::parse(metric).unwrap_or_else(|| {
-        error!(
-            "turbovec.nearest_partitions: unknown metric '{metric}' (use '<=>', '<->', or '<#>')"
-        )
-    });
-    let summaries = load_summaries(parent);
-    if summaries.is_empty() {
+    let mut nearest = Vec::new();
+    select_each(
+        &format!(
+            "SELECT s.partition FROM turbovec.partition_summary AS s \
+             WHERE  s.parent OPERATOR(pg_catalog.=) $1 \
+             ORDER  BY s.centroid OPERATOR(turbovec.{}) $2::turbovec.vector, s.partition \
+             LIMIT  $3",
+            distance_operator(metric)
+        ),
+        &[
+            parent.into(),
+            query.data.into(),
+            i64::from(k_partitions).into(),
+        ],
+        |row| nearest.extend(unsafe { row.get::<pg_sys::Oid>(1) }),
+    );
+    if nearest.is_empty() {
         error!(
             "turbovec.nearest_partitions: no summaries for {parent:?} — call turbovec.refresh_partition_summary(parent, vec_col) first"
         );
     }
-    // Dim guard: a query against summaries of a different dim is a user
-    // error; catch it rather than scoring garbage.
-    let sdim = summaries[0].1.len();
-    if query.dim() != sdim {
-        error!(
-            "turbovec.nearest_partitions: query dim {} != summary dim {sdim}",
-            query.dim()
-        );
-    }
-    let chosen = rank_nearest(query.as_slice(), &summaries, k_partitions as usize, metric);
-    TableIterator::new(chosen.into_iter().map(|oid| (oid,)).collect::<Vec<_>>())
+    TableIterator::new(nearest.into_iter().map(|oid| (oid,)))
 }
 
 extension_sql!(
@@ -385,86 +230,154 @@ extension_sql!(
 );
 
 #[cfg(any(test, feature = "pg_test"))]
+#[pgrx::pg_schema]
 mod tests {
+    #[allow(unused_imports)]
     use super::*;
 
-    // Three well-separated summaries in 2-D. Query near summary #1.
-    fn fixture() -> Vec<(i32, Vec<f32>)> {
-        vec![
-            (10, vec![0.0, 0.0]),
-            (11, vec![10.0, 0.0]),
-            (12, vec![0.0, 10.0]),
-            (13, vec![10.0, 10.0]),
-        ]
+    /// A list-partitioned table with one row per entry of `rows`, each in its
+    /// own partition `<table>_<index>`.
+    fn partitions(table: &str, rows: &[&str]) {
+        Spi::run(&format!(
+            "SET search_path = public, turbovec; \
+             CREATE TABLE {table} (k int, emb turbovec.vector) PARTITION BY LIST (k)"
+        ))
+        .unwrap();
+        for (k, row) in rows.iter().enumerate() {
+            Spi::run(&format!(
+                "CREATE TABLE {table}_{k} PARTITION OF {table} FOR VALUES IN ({k}); \
+                 INSERT INTO {table} VALUES ({k}, '{row}')"
+            ))
+            .unwrap();
+        }
     }
 
-    #[test]
-    fn rank_l2_picks_nearest_in_order() {
-        let s = fixture();
-        // Query at (9,1). dist^2: (10,0)=2 #11; (0,0)=82 #10; (10,10)=82 #13;
-        // (0,10)=162 #12. The 82-tie between #10 (input idx 0) and #13 (idx 3)
-        // breaks toward the lower input index -> #10 before #13.
-        let q = [9.0f32, 1.0];
-        let got = rank_nearest(&q, &s, 4, Metric::L2);
-        assert_eq!(got, vec![11, 10, 13, 12]);
+    fn refresh(table: &str) -> i64 {
+        Spi::get_one(&format!(
+            "SELECT turbovec.refresh_partition_summary('{table}'::regclass, 'emb')"
+        ))
+        .unwrap()
+        .unwrap()
     }
 
-    #[test]
-    fn rank_respects_k() {
-        let s = fixture();
-        let q = [9.0f32, 1.0];
-        assert_eq!(rank_nearest(&q, &s, 2, Metric::L2), vec![11, 10]);
-        assert_eq!(rank_nearest(&q, &s, 1, Metric::L2), vec![11]);
+    /// The names of the partitions `nearest_partitions()` picks, in order.
+    fn nearest(table: &str, query: &str, k: i32, metric: &str) -> Vec<String> {
+        Spi::connect(|client| {
+            client
+                .select(
+                    &format!(
+                        "SELECT c.relname::text FROM turbovec.nearest_partitions( \
+                           '{table}'::regclass, '{query}', {k}, '{metric}') WITH ORDINALITY n(p, o) \
+                         JOIN pg_class c ON c.oid = n.p ORDER BY o"
+                    ),
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .map(|row| row.get::<String>(1).unwrap().unwrap())
+                .collect()
+        })
     }
 
-    #[test]
-    fn rank_edge_cases() {
-        let s = fixture();
-        let q = [0.0f32, 0.0];
-        assert!(rank_nearest(&q, &s, 0, Metric::L2).is_empty());
-        // k larger than N clamps to N, no panic.
-        assert_eq!(rank_nearest(&q, &s, 99, Metric::L2).len(), 4);
-        // Empty summaries -> empty.
-        let empty: Vec<(i32, Vec<f32>)> = Vec::new();
-        assert!(rank_nearest(&q, &empty, 3, Metric::L2).is_empty());
+    /// The order each metric gives, a tie (broken by oid, i.e., creation
+    /// order), a zero centroid (its cosine distance is NaN: last), and k
+    /// beyond the partition count.
+    #[pg_test]
+    fn nearest_partitions_ranks_by_metric() {
+        partitions("np", &["[0,0]", "[10,0]", "[0,10]", "[10,10]", "[5,5]"]);
+        assert_eq!(refresh("np"), 5);
+        assert_eq!(
+            nearest("np", "[9,1]", 9, "l2"),
+            ["np_1", "np_4", "np_0", "np_3", "np_2"]
+        );
+        assert_eq!(nearest("np", "[9,1]", 2, " <-> "), ["np_1", "np_4"]);
+        assert_eq!(
+            nearest("np", "[2,2]", 9, "Cosine"),
+            ["np_3", "np_4", "np_1", "np_2", "np_0"]
+        );
+        assert_eq!(
+            nearest("np", "[1,0.5]", 9, "<#>"),
+            ["np_3", "np_1", "np_4", "np_2", "np_0"]
+        );
     }
 
-    #[test]
-    fn rank_cosine_ignores_magnitude() {
-        // Cosine cares only about direction: (5,5) and (1,1) are the same
-        // direction, so a query along (1,1) is equidistant (cos dist 0) to
-        // both; the tie breaks toward the lower input index (id 20).
-        let s = vec![(20, vec![1.0f32, 1.0]), (21, vec![5.0f32, 5.0])];
-        let q = [2.0f32, 2.0];
-        assert_eq!(rank_nearest(&q, &s, 1, Metric::Cosine), vec![20]);
+    #[pg_test]
+    #[should_panic(expected = "unknown metric 'bogus'")]
+    fn nearest_partitions_rejects_an_unknown_metric() {
+        partitions("np_m", &["[1,0]"]);
+        refresh("np_m");
+        nearest("np_m", "[1,0]", 1, "bogus");
     }
 
-    #[test]
-    fn rank_neg_ip_prefers_larger_dot() {
-        // Negative inner product: larger dot -> smaller (more negative) key
-        // -> ranked first.
-        let s = vec![(30, vec![1.0f32, 0.0]), (31, vec![3.0f32, 0.0])];
-        let q = [1.0f32, 0.0];
-        assert_eq!(rank_nearest(&q, &s, 1, Metric::NegInnerProduct), vec![31]);
+    #[pg_test]
+    #[should_panic(expected = "different vector dimensions 2 and 3")]
+    fn nearest_partitions_rejects_another_dimension() {
+        partitions("np_d", &["[1,0]"]);
+        refresh("np_d");
+        nearest("np_d", "[1,0,0]", 1, "<=>");
     }
 
-    #[test]
-    fn rank_nan_sorts_last() {
-        // Cosine against a zero centroid is NaN; it must sort AFTER finite
-        // distances, never crowd out a real neighbour.
-        let s = vec![(40, vec![0.0f32, 0.0]), (41, vec![1.0f32, 1.0])];
-        let q = [1.0f32, 1.0];
-        assert_eq!(rank_nearest(&q, &s, 2, Metric::Cosine), vec![41, 40]);
+    #[pg_test]
+    #[should_panic(expected = "call turbovec.refresh_partition_summary")]
+    fn nearest_partitions_needs_a_summary() {
+        partitions("np_s", &["[1,0]"]);
+        nearest("np_s", "[1,0]", 1, "<=>");
     }
 
-    #[test]
-    fn metric_parse_forms() {
-        assert_eq!(Metric::parse("<=>"), Some(Metric::Cosine));
-        assert_eq!(Metric::parse(" Cosine "), Some(Metric::Cosine));
-        assert_eq!(Metric::parse("<->"), Some(Metric::L2));
-        assert_eq!(Metric::parse("L2"), Some(Metric::L2));
-        assert_eq!(Metric::parse("<#>"), Some(Metric::NegInnerProduct));
-        assert_eq!(Metric::parse("ip"), Some(Metric::NegInnerProduct));
-        assert_eq!(Metric::parse("bogus"), None);
+    /// The summary is the mean of the rows that have a vector of the table's
+    /// dimension; an empty partition gets none, and a refresh replaces the
+    /// old rows.
+    #[pg_test]
+    fn refresh_partition_summary_averages_each_partition() {
+        partitions("rp", &["[1,2]", "[4,4]"]);
+        Spi::run(
+            "CREATE TABLE rp_2 PARTITION OF rp FOR VALUES IN (2); \
+             INSERT INTO rp VALUES (0, '[3,6]'), (0, '[9,9,9]')",
+        )
+        .unwrap();
+        Spi::run("INSERT INTO rp (k) VALUES (0), (2)").unwrap();
+        for _ in 0..2 {
+            assert_eq!(refresh("rp"), 2);
+            let got: Option<String> = Spi::get_one(
+                "SELECT string_agg(partition::text || '=' || centroid::text, ' ' ORDER BY partition) \
+                 FROM turbovec.partition_summary WHERE parent = 'rp'::regclass",
+            )
+            .unwrap();
+            assert_eq!(got.as_deref(), Some("rp_0=[2, 4] rp_1=[4, 4]"));
+        }
+    }
+
+    /// The grants docs/PRODUCTION.md gives a role that is not the owner.
+    #[pg_test]
+    fn nearest_partitions_works_with_the_documented_grants() {
+        partitions("np_g", &["[1,0]", "[0,1]"]);
+        refresh("np_g");
+        Spi::run(
+            "CREATE ROLE np_reader; \
+             GRANT USAGE ON SCHEMA turbovec TO np_reader; \
+             GRANT SELECT ON turbovec.partition_summary TO np_reader; \
+             GRANT SELECT ON np_g TO np_reader; \
+             SET ROLE np_reader",
+        )
+        .unwrap();
+        assert_eq!(nearest("np_g", "[1,0]", 1, "<=>"), ["np_g_0"]);
+        Spi::run("RESET ROLE").unwrap();
+    }
+
+    /// Nothing these functions run may resolve through the caller's
+    /// search_path, including the type of the values they bind.
+    #[pg_test]
+    fn partition_functions_ignore_shadowing_objects() {
+        partitions("np_e", &["[1,0]", "[0,1]"]);
+        crate::relation::shadow_everything();
+        assert_eq!(refresh("public.np_e"), 2);
+        let first: Option<pg_sys::Oid> = Spi::get_one(
+            "SELECT p FROM turbovec.nearest_partitions('public.np_e'::regclass, '[0,1]', 1) p",
+        )
+        .unwrap();
+        assert_eq!(
+            first,
+            Spi::get_one("SELECT 'public.np_e_1'::regclass::pg_catalog.oid").unwrap()
+        );
     }
 }

@@ -76,7 +76,11 @@ fn max_sim_with<F: Fn(&[f32], &[f32]) -> f64>(query: &[Vector], doc: &[Vector], 
                 best = s;
             }
         }
-        total += best;
+        // A query token with no finite similarity, e.g. the cosine of an
+        // all-zero token, matches nothing and adds nothing.
+        if best.is_finite() {
+            total += best;
+        }
     }
     total
 }
@@ -112,11 +116,9 @@ fn max_sim(query: Vec<Vector>, doc: Vec<Vector>) -> f64 {
 /// `MaxSim(Q, D) = sum_{q in Q} max_{d in D} (1 - cosine_distance(q, d))`.
 ///
 /// Identical contract to [`max_sim`] but normalises each pair, so it
-/// is correct for un-normalised token vectors. A zero-norm token
-/// makes its pair's cosine `NaN`; `NaN` never wins a `>` comparison,
-/// so a zero token simply never becomes the per-query max (and if
-/// *every* doc token is zero, that query token contributes `NaN`,
-/// propagating to the sum — document your tokens are non-zero).
+/// is correct for un-normalised token vectors.  An all-zero token has
+/// no direction and matches nothing: such a query token adds 0 to the
+/// sum, and such a doc token is never the best match.
 ///
 /// Empty query or empty doc scores `0.0`.
 #[pg_extern(immutable, parallel_safe)]
@@ -211,6 +213,17 @@ mod tests {
         let dot = max_sim_with(&q, &d, kernels::dot);
         assert!((cos - dot).abs() < 1e-6, "cos {cos} dot {dot}");
         assert!((cos - 1.0).abs() < 1e-6, "cos {cos}");
+    }
+
+    /// An all-zero query token (padding) matches nothing and adds nothing, so
+    /// it leaves the ranking of the documents alone.
+    #[test]
+    fn max_sim_cosine_ignores_zero_tokens() {
+        let cos = |a: &[f32], b: &[f32]| 1.0 - kernels::cosine_distance(a, b);
+        let padded = [v(&[1.0, 0.0]), v(&[0.0, 0.0])];
+        assert_eq!(max_sim_with(&padded, &[v(&[1.0, 0.0])], cos), 1.0);
+        assert_eq!(max_sim_with(&padded, &[v(&[0.0, 1.0])], cos), 0.0);
+        assert_eq!(max_sim_with(&padded, &[v(&[0.0, 0.0])], cos), 0.0);
     }
 
     #[test]

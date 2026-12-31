@@ -9,10 +9,11 @@
 //!
 //! Invalidation is best-effort:
 //! * Each entry stores the relation's `pg_class.relfilenode` and
-//!   either `count(*)` (knn path) or the relfile meta page's
+//!   either a signature of the visible rows (knn path, see
+//!   `relation::row_signature`) or the relfile meta page's
 //!   `am_version` (AM path) at load time. Relfile rewrites
 //!   (CLUSTER, VACUUM FULL, REINDEX, TRUNCATE) bump the
-//!   relfilenode, and ordinary DML changes the row count / bumps
+//!   relfilenode, and ordinary DML changes the signature / bumps
 //!   the version; either mismatch forces a rebuild on the next
 //!   lookup.
 //! * Total cache size capped at `turbovec.cache_size_mb`. When the
@@ -2484,13 +2485,19 @@ fn enforce_cap(map: &mut HashMap<CacheKey, Entry>) {
 /// Returns 0 on lookup failure (callers treat that as "unknown" — a
 /// `0 != stored.relfilenode` comparison forces a rebuild).
 pub fn current_relfilenode(rel_oid: pg_sys::Oid) -> u32 {
-    let v: Option<i64> = Spi::get_one_with_args(
-        "SELECT (relfilenode)::int8 FROM pg_class WHERE oid = $1",
-        &[rel_oid.into()],
-    )
-    .ok()
-    .flatten();
-    v.unwrap_or(0) as u32
+    unsafe {
+        let tuple = pg_sys::SearchSysCache1(
+            pg_sys::SysCacheIdentifier::RELOID as i32,
+            pg_sys::Datum::from(rel_oid),
+        );
+        if tuple.is_null() {
+            return 0;
+        }
+        let form = pg_sys::GETSTRUCT(tuple) as pg_sys::Form_pg_class;
+        let relfilenode = (*form).relfilenode.to_u32();
+        pg_sys::ReleaseSysCache(tuple);
+        relfilenode
+    }
 }
 
 /// Pull the current relfilenode straight off the in-memory

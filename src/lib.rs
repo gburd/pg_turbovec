@@ -52,6 +52,7 @@ pub mod kernels;
 pub mod knn;
 pub mod normalize;
 pub mod partition;
+pub(crate) mod relation;
 pub mod vec;
 pub mod xact;
 
@@ -7638,8 +7639,8 @@ mod tests {
     }
 
     /// `turbovec.knn()` cache hashes on `(rel_oid, attnum, bit_width,
-    /// dim)` and validates against current `(relfilenode, n_rows)`.
-    /// A row-count change alone is enough to force a rebuild on the
+    /// dim)` and validates against the current `(relfilenode, row
+    /// signature)`. A new row is enough to force a rebuild on the
     /// next call. Done in two separate transactions because pgrx-tests
     /// wraps each `#[pg_test]` in BEGIN/ROLLBACK and inside one
     /// transaction PG hides relfilenode rewrites from the SPI client.
@@ -7662,8 +7663,8 @@ mod tests {
         .unwrap();
         assert_eq!(warm_count, Some(2));
 
-        // Insert a 3rd row; cache key matches but `n_rows` has
-        // changed, so the next lookup must rebuild.
+        // Insert a 3rd row; cache key matches but the row signature
+        // has changed, so the next lookup must rebuild.
         Spi::run("INSERT INTO rc_t VALUES (3, '[0,0,1,0,0,0,0,0]')").unwrap();
         let after: Option<i64> = Spi::get_one(&format!(
             "SELECT count(*) FROM turbovec.knn(\

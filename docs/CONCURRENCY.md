@@ -18,10 +18,15 @@ item 2 ("Concurrent query throughput").
   mutex — each backend has its own copy of the static.
 - We did **not** ship a sharded / RwLock / OnceLock optimisation.
   The data does not justify it. If we want to push QPS at high N,
-  the highest-leverage targets are the per-lookup `count(*)` and
-  the `relation_row_count` SPI roundtrip in `src/knn.rs`.
+  the highest-leverage target is the per-lookup `count(*)`.
 
 The rest of this document records the methodology and raw numbers.
+
+The numbers below predate v2.17.2.  Since then a cache hit no longer runs
+`count(*)` or queries `pg_class`.  It compares a hash over the visible rows,
+and skips the scan for that hash while no transaction that wrote something
+has finished since the backend's previous call (`row_signature` in
+`src/relation.rs`).
 
 ## 1. Why two benchmarks?
 
@@ -178,22 +183,10 @@ What we did instead:
   `benches/results/concurrent_knn*.json` so the comparison stays
   honest.
 
-If we ever do want to push the pgbench numbers, the targets in
-priority order are:
-
-1. **Cache `relation_row_count` per (rel_oid, xmin)** so the
-   `count(*)` only runs once per snapshot. This is the single
-   biggest knob.
-2. **Replace the `pg_class` SPI call** with a direct
-   `RelationGetRelid` / `RelationGetRelFilenumber` lookup on a
-   pinned relation reference, eliminating SPI parse/plan
-   overhead.
-3. **Only then** revisit the cache mutex. If a future change
-   makes per-call work much cheaper (e.g. an in-memory `IdMapIndex`
-   deserialiser that lifts cache hit cost from ~340 µs to ~30 µs),
-   the mutex's contribution to the hot path could become
-   non-trivial and a `RwLock` or sharded layout would matter.
-   Today it does not.
+If a future change makes per-call work much cheaper (e.g. an in-memory
+`IdMapIndex` deserialiser that lifts cache hit cost from ~340 µs to ~30 µs),
+the mutex's contribution to the hot path could become non-trivial and a
+`RwLock` or sharded layout would matter. Today it does not.
 
 ## 6. Reproducing
 

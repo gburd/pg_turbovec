@@ -98,6 +98,16 @@ vectors). The function is `STABLE PARALLEL SAFE` and rebuilds the
 in-memory index on the first call in a backend, then caches it
 (`turbovec.cache_size_mb`) for subsequent calls in that backend.
 
+A cached index is used only while the caller sees the same rows as when it
+was built, so each call sees all committed changes.  Any INSERT, UPDATE, or
+DELETE on the table makes the next call rebuild the index.  To detect one, a
+call scans the table (without reading the vectors) if any transaction on the
+server that wrote something, to whatever table, has finished since the
+backend's previous call.  With row security on the table, every call scans
+it.  For a table that changes often, or a large one on a busy server, create
+an index (`CREATE INDEX ... USING turbovec`) and query with `ORDER BY`.
+Views and foreign tables are never cached.
+
 ### 5.1 Tuning bit width
 
 ```sql

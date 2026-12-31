@@ -133,7 +133,7 @@ backward-compatibly (a v4 binary reads v3 indexes as flat, no
 REINDEX). Future majors should attempt to remain online-upgradable
 from the 1.x line unless the cost of doing so is prohibitive.
 
-### Current (as of v2.18.0, 2026-12-31)
+### Current (as of v2.19.0, 2026-12-31)
 
 `docs/UPGRADING.md` holds the authoritative, per-release migration matrix —
 it is updated every release and drift-check enforces that. The summary:
@@ -153,13 +153,14 @@ it is updated every release and drift-check enforces that. The summary:
 | 2.17.0      | 2.17.1 | `ALTER EXTENSION` only — no REINDEX by the upgrade. **PATCH:** the deferred commit-time flush (`xact.rs::flush_target`) skips a dropped index and follows storage another index took over in the transaction (PG19 `REPACK (CONCURRENTLY)`, ALTER COLUMN TYPE keeping the index); a dirty cache entry follows its index to copied storage (`SET TABLESPACE`); a rebuild in a rolled-back savepoint restores the pending rows. REINDEX an index that took `INSERT; SET TABLESPACE; INSERT`, or a savepoint-rolled-back REINDEX/TRUNCATE after inserts, in one transaction on 2.15.2–2.17.0. |
 | 2.17.1      | 2.17.2 | `ALTER EXTENSION`; REINDEX only indexes already damaged (list in `docs/UPGRADING.md`). **PATCH:** IVF rows on reused TIDs, 1-bit writes dropping other indexes' rows, PREPARE TRANSACTION, `bit_width` changes, interrupted commits, standby reads, `search_path` hijack. |
 | 2.17.2      | 2.18.0 | `ALTER EXTENSION` only, no REINDEX. **MINOR:** graph kind removed (old graph indexes are scanned as flat), queries without ORDER BY no longer come back empty with `enable_seqscan = off`, 3 GUCs gone. |
+| 2.18.0      | 2.19.0 | `ALTER EXTENSION` only, no REINDEX, **new library first** (restart if preloaded): the handler's C symbol is new, so an old library errors instead of misreading a range key as `=`. **MINOR:** ranges, arrays and timestamps on the filter column; top-k heap in turbovec (carry #9); failed scans free their state. |
 
 One exception worth knowing: a **`bit_width = 1`** index created before
 v2.7.0 that took inserts after a VACUUM should be `REINDEX`ed — v2.7.0 fixed
 a tombstone-resurrection bug in the BQ insert path. 2/3/4-bit was never
 affected.
 
-### Where the project actually is (v2.18.0)
+### Where the project actually is (v2.19.0)
 
 Per-release detail lives in `CHANGELOG.md`; this section is only what an
 agent needs to orient. Do not add release blurbs here — they go stale and
@@ -268,15 +269,13 @@ at DEFAULT settings and comparing with a fresh index
 (`tests/e2e/12_churn_matches_rebuild.sh`), and, for standby and concurrency
 tests, a new connection per query, because a warm cache hides torn reads.
 
-**`am_version` is a cache key and must strictly increase on every rewrite
-that changes content.** The scan cache is keyed on `(relfilenode,
-am_version)`; a rewrite that reuses a version leaves every backend that cached
-the old content serving it (silently missing rows, invisible to
-`turbovec_check`). A deferred-commit writer's own `version_existing + rows`
-is stale once another writer commits, so the deferred flush stamps
-`relfile::next_am_version` (max of disk+1 and its own count); the
-synchronous writers (BQ and graph insert, every VACUUM path) read the meta
-under the exclusive rewrite lock and stamp disk+1, which is equally safe.
+**`am_version` is a cache key and must change on every rewrite that changes
+content.** The scan cache is keyed on `(relfilenode, am_version)`; a rewrite
+that reuses a version leaves every backend that cached the old content serving
+it (silently missing rows, invisible to `turbovec_check`). Every writer reads
+the version on disk under the exclusive rewrite lock and stamps
+`relfile::next_am_version` of it. It wraps, so compare versions only for
+equality.
 **The committing backend's cache entry is only current if nobody else
 changed the index since it loaded:** `reconcile_and_write_flush` returns a
 `FlushOutcome`, and `cache::clear_dirty` keeps the entry (relabelled with
@@ -534,7 +533,7 @@ Every tagged release must:
 1. Have an entry in `CHANGELOG.md` with the date and a Migration
    section describing the upgrade action.
 2. Have a corresponding migration file in `migrations/`, even if empty.
-3. Pass `cargo pgrx test pg16` cleanly (current count: 496 passed, 3 ignored,
+3. Pass `cargo pgrx test pg16` cleanly (current count: 503 passed, 3 ignored,
    the same on 13, 16 and 19).
 4. Pass `bash scripts/drift-check.sh`.
 5. Be tagged AND pushed to BOTH `origin` (Codeberg) and `github`

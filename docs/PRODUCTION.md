@@ -577,7 +577,7 @@ SET turbovec.normalize_on_insert = on;
 -- yet vacuumed, other sessions' uncommitted or rolled-back inserts):
 -- the first search_k candidates are all the executor gets. Opt into
 -- relaxed_order (or raise search_k, or let VACUUM run) for that case;
--- for WHERE col = v use a filter column (docs/FILTERING.md § 2.5).
+-- for a condition on one column use a filter column (docs/FILTERING.md § 2.5).
 -- pgvector parity: mirrors hnsw.iterative_scan (which also defaults
 -- off; strict_order is future work).
 SET turbovec.iterative_scan = off;  -- off (default) | relaxed_order

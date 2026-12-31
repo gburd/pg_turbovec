@@ -4,6 +4,88 @@ All notable changes to `pg_turbovec` are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.19.0] — 2026-12-31
+
+MINOR: **ranges and `IN` lists on the filter column now narrow the vector
+search, and a scan that asks for many candidates is faster.**  No wire-format
+change (`MetaPageData::version` stays **8**), no scoring change, no REINDEX.
+
+### Added
+
+- **Filter column: `<`, `<=`, `>=`, `>`, `BETWEEN`, `IN (...)`, and
+  `= ANY (array)`.**  Only `=` reached the index before; other conditions were
+  applied after the vector search, which can return too few rows.  They work on
+  existing indexes, alone or combined, on every supported PostgreSQL version.
+  See [`docs/FILTERING.md` § 2.5](docs/FILTERING.md#25-filter-column-v2170).
+- **`timestamp` and `timestamptz` filter columns.**
+
+### Changed
+
+- **A search for many candidates is faster.**  Every candidate kept used to
+  cost a pass over all the others (issue #7).  On 1M x 768-d vectors with the
+  index in memory, the p99 of an unfiltered query fell from 56 to 7 ms.
+- **Filtered IVF scans are faster**, most of all with `turbovec.out_of_core`
+  in effect, the default for larger indexes: with a 1 % filter on the same
+  table, a query that took 773 ms takes 24 ms, and 28 ms became 14 ms with the
+  index in memory.  Recall is unchanged (1.000).
+- **An out-of-core IVF scan with a filter reads only the pages that hold
+  matching rows**, not every page of the cells it visits.
+- A cancelled IVF build with the older trainer (`turbovec.ivf_use_emeans =
+  off`) stops sooner on a large table.
+
+### Fixed
+
+- **An out-of-core IVF index with 4,096 or more lists could miss rows** (since
+  1.21.0).  Its scan finds the nearest cells through a graph, and could not
+  reach cells in groups far from the first one.  Even a filtered search that
+  reported `exact` was affected.  The graph remains approximate, and
+  `turbovec.coarse_graph = off` scans all centroids instead, which also avoids
+  the problem in older versions.  The data in the index was correct.
+- **An index built `WITH (assign_dups > 1)` could return a row more than
+  once**, and too few rows for a `LIMIT` or a filter.
+- **A query that failed during an index scan leaked memory**, up to a whole
+  cached index if another session changed the index afterwards.  A
+  `statement_timeout` or a cancelled query was enough.
+- **After about four billion inserted or deleted rows, sessions would have
+  kept using their cached copy of an index** and missed later changes.  The
+  counter behind it now wraps, and an insert advances it once per commit, not
+  once per row.
+- The notice after building a large index without `lists` called it exact.
+  That is not true for `bit_width = 1`.
+- The advice in most errors and warnings was printed as `DETAIL`, not `HINT`.
+
+### Documentation
+
+- The 1-bit documents are one, `docs/ONEBIT_BQ.md`, checked against the raw
+  results; several claims in it were wrong.  `docs/PRODUCTION.md` is the only
+  place that lists defaults and ranges of settings.  The README said that a
+  scan uses up to four threads by default; it has been one since 2.14.0.
+- `docs/COMPARE_PG_PINECONE.md` has a measured comparison with pg_pinecone
+  0.16.0 and pgvector 1.0.0 on 1M x 768-d vectors, filtered and not.  Filtered
+  queries come close to pg_pinecone's; unfiltered ones are several times
+  slower.
+
+### Migration
+
+1. Install the new library, on standbys too.
+2. Restart every server that has `pg_turbovec` in `shared_preload_libraries`.
+3. `ALTER EXTENSION pg_turbovec UPDATE TO '2.19.0';`
+
+**The order matters in this release.**  A library older than 2.19 would treat a
+range condition on a filter column as `=`.  To prevent that, the update refers
+to a function only the new library has.  With the old one still loaded, the
+update fails with `could not find function "turbovec_index_handler_v2_19"`.
+
+A session or a standby that still runs the old library after the update gets
+the same error from queries of a table with a turbovec index, and on
+PostgreSQL 18 and later from most queries in that database, until it reconnects
+or restarts.  The same happens after going back to an older library.
+
+The update locks every turbovec index, so it waits for transactions that use
+one, and new queries wait behind it; set a `lock_timeout` first and retry if it
+fails.  On a standby it cancels such queries.  Do not create a turbovec index
+in another session during the update.  No REINDEX is needed.
+
 ## [2.18.0] — 2026-12-31
 
 MINOR: **the graph index kind, deprecated since 2.5.0, is removed, and a query

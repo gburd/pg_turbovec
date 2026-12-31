@@ -21,18 +21,19 @@ selective `WHERE`.** The decision matrix in § 5 makes this precise.
 
 ## TL;DR decision matrix
 
-> **v2.17.0: the filter column is now the default answer for `WHERE col = v`.**
+> **The filter column (v2.17.0) is the default answer for a condition on one
+> column**: `=`, and since v2.19.0 also ranges, `IN (...)`, and `= ANY (...)`.
 > `CREATE INDEX ... USING turbovec (emb vec_cosine_ops, tenant_id)` plus a
 > plain btree on `tenant_id` makes the ordinary `WHERE tenant_id = $1 ORDER BY
 > emb <=> $2 LIMIT k` query exact for selective filters and high-recall for
 > broad ones, on flat and IVF indexes, with no caller plumbing.  See
 > [section 2.5](#25-filter-column-v2170).  The rest of this guide covers the
-> cases it does not: ranges, `IN` lists, several predicates, and computed id
-> sets.
+> cases it does not: conditions on several columns, on expressions, and
+> computed id sets.
 
 | Filter shape | Selectivity | Corpus | Use |
 |---|---|---|---|
-| `col = v` on one column | any | any | **Filter column** (§ 2.5) |
+| `=`, `<`, `<=`, `>=`, `>`, `BETWEEN`, `IN (...)`, `= ANY (...)` on one column | any | any | **Filter column** (§ 2.5) |
 | Known/enumerable value (tenant, category) | any | any | **Partial index** (§ 2) |
 | Computed per query, an id set | **selective** (≤ ~5-10%) | flat-friendly (≤ ~1M) | **`knn(..., allowed)`** (§ 3) or **`SET turbovec.allowlist`** on the `ORDER BY` path (§ 3.5) |
 | Computed per query, an id set | **selective** | IVF (large) | **`SET turbovec.allowlist`** — in-kernel block-skip scoped to probed cells ∧ the id set (§ 3.5) |
@@ -102,8 +103,8 @@ This is the cheapest option when it applies because the filter is
 ## 2.5. Filter column (v2.17.0)
 
 A turbovec index may name **one plain column after the vector column**.  The
-planner then hands the query's `col = v` to the index as an index condition,
-and the scan narrows the vector search to the rows that match.
+planner then hands the query's conditions on it to the index as index
+conditions, and the scan narrows the vector search to the rows that match.
 
 ```sql
 CREATE INDEX items_emb ON items USING turbovec (embedding vec_cosine_ops, tenant_id)
@@ -138,7 +139,7 @@ btree on the column, under the query's own snapshot, and then:
   about as many matching rows as an unfiltered scan draws from the whole
   index.
 
-The executor still rechecks `col = v` against every returned row, so the
+The executor still rechecks the condition against every returned row, so the
 filter can only make results narrower and never wrong.  The lookup uses the
 query's snapshot, so the filter follows MVCC exactly like the heap: this
 transaction's own uncommitted rows are found, other sessions' uncommitted
@@ -157,6 +158,10 @@ top-10; the filter is independent of vector position, the hard case):
 | 1 % (2,000 rows) | 0.030 @ 12.2 ms | **1.000** @ 18.3 ms | masked |
 | 10 % (20,000 rows) | 0.270 @ 12.1 ms | **0.994** @ 24.3 ms | masked |
 
+On 1M x 768-d vectors (`lists = 1000`, 2.19.0), a 1 % filter takes 14 to 28 ms
+and a 10 % filter 15 to 25 ms, at recall@10 of 1.000 and 0.971 to 0.999
+([comparison with pg_pinecone](COMPARE_PG_PINECONE.md)).
+
 The single-column index answers quickly and wrongly: it ranks the whole
 index, keeps `search_k` candidates, and the executor throws away nearly all
 of them.  (`iterative_scan = relaxed_order` recovers some of that by
@@ -165,7 +170,8 @@ refilling, at a much higher latency.)
 **Requirements and limits.**
 
 - The column must be a plain table column of type `int2`, `int4`, `int8`,
-  `text`, `uuid`, `bool`, or `date`, and there may be only one.  Expressions
+  `text`, `uuid`, `bool`, `date`, `timestamp`, or `timestamptz` (the last two
+  since v2.19.0), and there may be only one.  Expressions
   and a second filter column are refused at `CREATE INDEX`.
 - A **btree whose first column is the filter column** must exist: valid, not
   partial, no expression columns, using the same collation as the query, and
@@ -179,8 +185,15 @@ refilling, at a much higher latency.)
   column.  A plain `WHERE col = v` should use the btree.
 - Flat, IVF and 1-bit indexes only.  A ColBERT index refuses a
   filter column.
-- Equality only.  Ranges, `IN (...)` and several predicates still post-filter
-  or need `turbovec.allowlist` (§ 3.5).
+- `=`, `<`, `<=`, `>=`, `>`, `BETWEEN`, `IN (...)`, and `= ANY (array)`, in
+  any combination joined by `AND`.  Before v2.19.0 only `=` reached the index.
+  `<>`, `NOT IN`, `IS NULL`, and in general `LIKE` and conditions joined by
+  `OR` are applied after the vector search, as are conditions on other columns
+  (§ 3.5 has a way around that).  `EXPLAIN` tells: what narrows the search is
+  in `Index Cond`.
+- A range on a `text` column needs a btree in the collation of the query,
+  which is what a plain `CREATE INDEX` gives.  A `text_pattern_ops` btree
+  serves `=` and `IN`, but no range.
 - A filter matching more than `turbovec.filter_max_matches` rows (default
   1,000,000) is not collected; the scan post-filters, as for a missing btree.
   At that breadth the filter removes little anyway.
@@ -583,9 +596,8 @@ Quick reflexes:
 
 ## 6. The honest limitation: no in-traversal pushdown on the AM path
 
-> **v2.17.0:** an equality filter on one column is now pushed into the scan
-> (§ 2.5).  This section still describes everything else: ranges, `IN`
-> lists, several predicates, and expressions.
+> Conditions on one column can be pushed into the scan (§ 2.5).  This section
+> describes everything else: conditions on other columns, and expressions.
 
 This is the genuine gap versus Qdrant (filterable HNSW) and
 VectorChord (prefilter). On the **index-AM `ORDER BY` path**,

@@ -1,0 +1,77 @@
+Timing is on. ALTER TABLE Time: 4.715 ms 
+ :: ALTER TABLE items ALTER COLUMN embedding SET STORAGE PLAIN
+Timing is on. ALTER TABLE Time: 4.429 ms 
+ :: ALTER TABLE items_tv ALTER COLUMN embedding SET STORAGE PLAIN
+DROP INDEX
+DROP INDEX
+DROP INDEX
+Timing is on. VACUUM Time: 11200.352 ms (00:11.200) 
+ :: VACUUM FULL items
+Timing is on. VACUUM Time: 9376.451 ms (00:09.376) 
+ :: VACUUM FULL items_tv
+VACUUM
+VACUUM
+Timing is on. CREATE INDEX Time: 62820.949 ms (01:02.821) 
+ :: CREATE INDEX hnsw_idx ON items USING hnsw (embedding vector_cosine_ops) WITH (m=16, ef_construction=64)
+Timing is on. NOTICE:  pg_pinecone: calibrated for recall@10 0.95: probing 13 of 1000 lists and rescoring 100 rows reached 0.976 on 200 sample queries (2.40 s) CREATE INDEX Time: 36718.891 ms (00:36.719) 
+ :: CREATE INDEX pin_correlated_0010 ON items USING pinecone (embedding vector_cosine_ops, filt_correlated_0010_eq) WITH (mode='local')
+Timing is on. CREATE INDEX Time: 255.739 ms 
+ :: CREATE INDEX bt_correlated_0010 ON items_tv (filt_correlated_0010_eq)
+Timing is on. CREATE INDEX Time: 142886.662 ms (02:22.887) 
+ :: CREATE INDEX tv_correlated_0010 ON items_tv USING turbovec (embedding turbovec.vec_cosine_ops, filt_correlated_0010_eq) WITH (lists=1000)
+Timing is on. NOTICE:  pg_pinecone: calibrated for recall@10 0.95: probing 11 of 1000 lists and rescoring 100 rows reached 0.976 on 200 sample queries (2.42 s) CREATE INDEX Time: 36945.654 ms (00:36.946) 
+ :: CREATE INDEX pin_correlated_0100 ON items USING pinecone (embedding vector_cosine_ops, filt_correlated_0100_eq) WITH (mode='local')
+Timing is on. CREATE INDEX Time: 256.583 ms 
+ :: CREATE INDEX bt_correlated_0100 ON items_tv (filt_correlated_0100_eq)
+Timing is on. CREATE INDEX Time: 142853.957 ms (02:22.854) 
+ :: CREATE INDEX tv_correlated_0100 ON items_tv USING turbovec (embedding turbovec.vec_cosine_ops, filt_correlated_0100_eq) WITH (lists=1000)
+Timing is on. NOTICE:  pg_pinecone: calibrated for recall@10 0.95: probing 15 of 1000 lists and rescoring 100 rows reached 0.974 on 200 sample queries (2.40 s) CREATE INDEX Time: 36651.978 ms (00:36.652) 
+ :: CREATE INDEX pin_uncorrelated_0010 ON items USING pinecone (embedding vector_cosine_ops, filt_uncorrelated_0010_eq) WITH (mode='local')
+Timing is on. CREATE INDEX Time: 254.777 ms 
+ :: CREATE INDEX bt_uncorrelated_0010 ON items_tv (filt_uncorrelated_0010_eq)
+Timing is on. CREATE INDEX Time: 142591.274 ms (02:22.591) 
+ :: CREATE INDEX tv_uncorrelated_0010 ON items_tv USING turbovec (embedding turbovec.vec_cosine_ops, filt_uncorrelated_0010_eq) WITH (lists=1000)
+Timing is on. NOTICE:  pg_pinecone: calibrated for recall@10 0.95: probing 8 of 1000 lists and rescoring 100 rows reached 0.973 on 200 sample queries (2.25 s) CREATE INDEX Time: 36624.133 ms (00:36.624) 
+ :: CREATE INDEX pin_uncorrelated_0100 ON items USING pinecone (embedding vector_cosine_ops, filt_uncorrelated_0100_eq) WITH (mode='local')
+Timing is on. CREATE INDEX Time: 257.400 ms 
+ :: CREATE INDEX bt_uncorrelated_0100 ON items_tv (filt_uncorrelated_0100_eq)
+Timing is on. CREATE INDEX Time: 142780.355 ms (02:22.780) 
+ :: CREATE INDEX tv_uncorrelated_0100 ON items_tv USING turbovec (embedding turbovec.vec_cosine_ops, filt_uncorrelated_0100_eq) WITH (lists=1000)
+Timing is on. NOTICE:  pg_pinecone: calibrated for recall@10 0.95: probing 14 of 1000 lists and rescoring 100 rows reached 0.974 on 200 sample queries (2.25 s) CREATE INDEX Time: 36405.710 ms (00:36.406) 
+ :: CREATE INDEX pin_uncorrelated_0001 ON items USING pinecone (embedding vector_cosine_ops, filt_uncorrelated_0001_eq) WITH (mode='local')
+Timing is on. CREATE INDEX Time: 256.451 ms 
+ :: CREATE INDEX bt_uncorrelated_0001 ON items_tv (filt_uncorrelated_0001_eq)
+Timing is on. CREATE INDEX Time: 142754.953 ms (02:22.755) 
+ :: CREATE INDEX tv_uncorrelated_0001 ON items_tv USING turbovec (embedding turbovec.vec_cosine_ops, filt_uncorrelated_0001_eq) WITH (lists=1000)
+                                      List of tables
+ Schema |   Name   | Type  | Owner  | Persistence | Access method |  Size   | Description 
+--------+----------+-------+--------+-------------+---------------+---------+-------------
+ public | items    | table | ubuntu | permanent   | heap          | 3907 MB | 
+ public | items_tv | table | ubuntu | permanent   | heap          | 3907 MB | 
+(2 rows)
+
+                                                 List of indexes
+ Schema |         Name          | Type  | Owner  |  Table   | Persistence | Access method |  Size   | Description 
+--------+-----------------------+-------+--------+----------+-------------+---------------+---------+-------------
+ public | bt_correlated_0010    | index | ubuntu | items_tv | permanent   | btree         | 6792 kB | 
+ public | bt_correlated_0100    | index | ubuntu | items_tv | permanent   | btree         | 6792 kB | 
+ public | bt_uncorrelated_0001  | index | ubuntu | items_tv | permanent   | btree         | 6792 kB | 
+ public | bt_uncorrelated_0010  | index | ubuntu | items_tv | permanent   | btree         | 6792 kB | 
+ public | bt_uncorrelated_0100  | index | ubuntu | items_tv | permanent   | btree         | 6792 kB | 
+ public | hnsw_idx              | index | ubuntu | items    | permanent   | hnsw          | 3905 MB | 
+ public | items_pkey            | index | ubuntu | items    | permanent   | btree         | 21 MB   | 
+ public | items_tv_pkey         | index | ubuntu | items_tv | permanent   | btree         | 21 MB   | 
+ public | pin_correlated_0010   | index | ubuntu | items    | permanent   | pinecone      | 130 MB  | 
+ public | pin_correlated_0100   | index | ubuntu | items    | permanent   | pinecone      | 130 MB  | 
+ public | pin_uncorrelated_0001 | index | ubuntu | items    | permanent   | pinecone      | 130 MB  | 
+ public | pin_uncorrelated_0010 | index | ubuntu | items    | permanent   | pinecone      | 130 MB  | 
+ public | pin_uncorrelated_0100 | index | ubuntu | items    | permanent   | pinecone      | 130 MB  | 
+ public | q_pkey                | index | ubuntu | q        | permanent   | btree         | 88 kB   | 
+ public | tv_correlated_0010    | index | ubuntu | items_tv | permanent   | turbovec      | 389 MB  | 
+ public | tv_correlated_0100    | index | ubuntu | items_tv | permanent   | turbovec      | 389 MB  | 
+ public | tv_uncorrelated_0001  | index | ubuntu | items_tv | permanent   | turbovec      | 389 MB  | 
+ public | tv_uncorrelated_0010  | index | ubuntu | items_tv | permanent   | turbovec      | 389 MB  | 
+ public | tv_uncorrelated_0100  | index | ubuntu | items_tv | permanent   | turbovec      | 389 MB  | 
+(19 rows)
+
+IDX_DONE

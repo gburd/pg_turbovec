@@ -772,8 +772,8 @@ The `turbovec` AM supports the full PostgreSQL index lifecycle:
 
 ### Filtered (hybrid) search
 
-For the common `WHERE col = v` case, give the index a **filter column**
-(v2.17.0) and keep a plain btree on that column:
+For a condition on one column (`=`, a range, `IN`), give the index a **filter
+column** and keep a plain btree on that column:
 
 ```sql
 CREATE INDEX items_emb ON items USING turbovec (embedding vec_cosine_ops, tenant_id);
@@ -782,7 +782,7 @@ CREATE INDEX items_tenant ON items (tenant_id);
 SELECT id FROM items WHERE tenant_id = $1 ORDER BY embedding <=> $2 LIMIT 10;
 ```
 
-The scan narrows the vector search to that tenant's rows: exact (recall 1.0)
+The scan narrows the vector search to the matching rows: exact (recall 1.0)
 up to `turbovec.filter_exact_max` matches, and IVF probes widened by
 1/selectivity beyond that.  On 200k x 64-d IVF at 1% selectivity it returns
 recall@10 1.000 where the single-column index post-filters to 0.030
@@ -1071,8 +1071,8 @@ To get the full `LIMIT`:
   expect.
 - Let VACUUM (autovacuum) run: it removes dead entries from the index.
 
-The same mechanism is why a selective `WHERE` can under-return; for an
-equality filter, use a filter column ([Filtered search](#filtered-hybrid-search)).
+The same mechanism is why a selective `WHERE` can under-return; for a
+condition on one column, use a filter column ([Filtered search](#filtered-hybrid-search)).
 Reported by txfs19260817.
 
 **Is `pg_turbovec` a drop-in replacement for `pgvector`?**

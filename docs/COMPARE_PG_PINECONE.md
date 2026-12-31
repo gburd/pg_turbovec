@@ -2,14 +2,26 @@
 
 A review of `pinecone-io/pg_pinecone` (announced 2026-10-27,
 <https://www.pinecone.io/blog/introducing-pg-pinecone/>) against pg_turbovec,
-done 2026-11-30.  Sources: the announcement, the `pinecone-io/pg_pinecone`
-README and repo metadata, and pg_turbovec's own docs.  **Everything here is a
-source/doc review, not a measured head-to-head.**  No pg_pinecone build was run;
-its latency/size numbers are Pinecone's own published figures on their hardware,
-and pg_turbovec's are from our prior benches on different hardware.  The two
-number sets are not directly comparable and nothing below should be promoted to
-a competitive performance claim without an A/B on one host (see the bench-host
-rules in `benches/METHODOLOGY.md`).
+done 2026-11-30 from the announcement, its README and repo metadata, and
+pg_turbovec's own docs, **and measured on 2026-12-31** (0.16.0 against 2.19.0).
+
+## Measured: 1M x 768-d on one host
+
+wiki_dpr, PostgreSQL 18, r6id.4xlarge, one client, everything in RAM.
+[Full results and their limits](../benches/results/vs_pgpinecone_20261231/FINDINGS.md);
+differences under about 30 % are noise.
+
+| | pg_pinecone 0.16.0 | pg_turbovec 2.19.0, in memory | default |
+|---|---|---|---|
+| 0.1 % filter | 9 to 11 ms, recall 1.000 | 12 ms, 1.000 | 14 ms, 1.000 |
+| 1 % filter | 10 to 15 ms, 0.988 to 1.000 | 14 to 16 ms, 1.000 | 24 to 28 ms, 1.000 |
+| 10 % filter | 13 to 18 ms, 1.000 | 15 to 16 ms, 0.971 to 0.999 | 21 to 25 ms, 0.971 to 0.999 |
+| no filter, recall 0.976 | 1.2 ms | 3.7 to 6.2 ms | 28 ms |
+| index size | 130 MB | 389 MB | 389 MB |
+| memory per backend | 4.5 MB | 776 MB | 76 MB |
+
+Filtered search is close.  Unfiltered search, index size, build time (37 s
+against 143 s) and memory per backend favour pg_pinecone clearly.
 
 ## The headline: pg_pinecone's native engine is pg_turbovec's architecture
 
@@ -24,11 +36,10 @@ values (RaBitQ) + full-vector rerank of a shortlist, filtering applied during
 the scan.  pg_turbovec is IVF (`WITH (lists = N)`) + TurboQuant quantized codes
 (1/2/4-bit, the 1-bit sign-BQ kind is the closest analogue to RaBitQ's ~1
 bit/dim) + exact-distance rerank, with filtering via the index AM.  Both are
-written in **Rust on pgrx** (pg_pinecone pins cargo-pgrx 0.19.2, pg_turbovec
-0.19.4), both are **Apache-2.0**, both keep the full vectors in the user's table
+written in **Rust on pgrx** (pg_pinecone 0.20.1, pg_turbovec 0.19.4), both are **Apache-2.0**, both keep the full vectors in the user's table
 and index only the codes.  The convergent design is strong external validation
 of pg_turbovec's core bet: at scale, IVF + bit-quantized codes beats HNSW on
-memory, build time, and filtered accuracy.  Pinecone makes exactly the argument
+index size and filtered accuracy.  (Not on build time: HNSW took 63 s above.)  Pinecone makes exactly the argument
 pg_turbovec's positioning docs make against HNSW.
 
 ## Where pg_pinecone is genuinely ahead
@@ -57,7 +68,8 @@ pg_turbovec's positioning docs make against HNSW.
    and above that the match set masks the kernel and IVF probes widen by
    1/selectivity (its mode H).  Measured on 200k x 64-d IVF: recall@10
    1.000 / 1.000 / 0.994 at 0.1% / 1% / 10%, against 0.002 / 0.030 / 0.270
-   post-filtered.  Still not compared head-to-head with pg_pinecone.
+   post-filtered.  2.19.0 extends it to ranges and `IN` lists, which
+   pg_pinecone's equality-only filter column does not take.
 
 2. **A three-engine escape hatch under one SQL surface.**  `native` (its own
    in-Postgres IVF/RaBitQ), `pgvector` (search an existing HNSW), and `remote`
@@ -81,8 +93,8 @@ pg_turbovec's positioning docs make against HNSW.
 ## Where pg_turbovec is ahead or at parity
 
 1. **PostgreSQL version coverage.**  pg_turbovec supports **13 through 19**
-   (19 GA since v2.16.2).  pg_pinecone requires **PostgreSQL 17 or 18** only:
-   no 19 yet, and nothing below 17.  For anyone not on 17/18 this is decisive.
+   (19 GA since v2.16.2).  pg_pinecone requires 17 or later (19 since its
+   0.16.0).
 
 2. **More index kinds and tunable precision.**  pg_turbovec ships flat, IVF,
    ColBERT (multivector), and a 1/2/4-bit quantization knob (`bit_width`).
@@ -102,20 +114,6 @@ pg_turbovec's positioning docs make against HNSW.
    yet established.  Not a feature, but a real differentiator for a system of
    record.
 
-## The one claim that should make us nervous
-
-Pinecone's published native-engine numbers on 1M x 768-d (their r6id.4xlarge):
-136 MB index; 1.3 ms at 0.95 recall, 2.3 ms at 0.99; and, the pointed one,
-**1.000 recall in 12.3 ms on a 10%-selective filter where HNSW's iterative scan
-tops out at 0.920**.  pg_turbovec's standing CO1024 numbers come from different
-hardware and a different filtering model, so we cannot say who wins.  But the
-filtered-exactness result is the axis Pinecone chose to plant its flag on, and
-it is the axis pg_turbovec's filtering docs are least confident about.  If we
-want to contest this, the work is: measure pg_turbovec's filtered recall+latency
-at matched selectivity against pg_pinecone's native engine on one host (both are
-pgrx/Rust, both installable side by side), on the wiki_dpr 1M/768 set they used,
-and report it honestly.
-
 ## Recommendation
 
 - **Do not chase the managed/remote/embed/rerank features.**  Those are
@@ -125,6 +123,8 @@ and report it honestly.
 - **Lead with PG 13-19 coverage, the precision knob, and the self-contained,
   corruption-hardened story** in any positioning.  Those are real, current
   advantages.
-- **Before any competitive claim, run the A/B** (wiki_dpr 1M/768, matched
-  recall and selectivity, one host, both extensions) per the methodology rules.
-  Until then this review stays un-benchmarked, by design.
+- **Close the gap in unfiltered search.**  Over half of a default (out-of-core)
+  query goes into rearranging codes for the SIMD kernels.  Store them ready to
+  scan, as pg_pinecone does.
+- **Do not claim to be faster than pg_pinecone.**  It is faster in most of what
+  was measured.

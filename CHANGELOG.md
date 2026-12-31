@@ -4,6 +4,47 @@ All notable changes to `pg_turbovec` are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.18.0] — 2026-12-31
+
+MINOR: **the graph index kind, deprecated since 2.5.0, is removed, and a query
+without `ORDER BY` no longer returns nothing when sequential scans are
+disabled.**  No wire-format change (`MetaPageData::version` stays **8**), no
+SQL object change, no scoring change, no REINDEX.
+
+### Fixed
+
+- **`SELECT count(*) FROM t` could return 0 with `enable_seqscan = off`**, as
+  could other queries without `ORDER BY`: any that reads no column, and any
+  whose `WHERE` matches a partial turbovec index.  The planner then
+  chose the turbovec index, which cannot serve such a query and returned no
+  rows.  PostgreSQL 13 and 16 did it on a vacuumed table, 19 on any.  The
+  planner now avoids the index there, and the scan raises an error instead of
+  returning nothing.
+
+### Removed
+
+- **Graph indexes (`WITH (graph = true)`).**  At matched recall they were
+  slower than flat and IVF indexes, and they lost recall as rows were inserted.
+  The option is still accepted, so that dumps restore, but it only raises a
+  warning.  Combining it with `lists`, `bit_width = 1`, a filter column or a
+  ColBERT index is no longer an error.
+- **An existing graph index keeps working** as a flat index: a query scans
+  every row instead of following the graph.  The next insert or VACUUM drops
+  the graph; `REINDEX` also gives the space back.  On a large table consider
+  `WITH (lists = N)`, because a flat scan reads every row.
+- The settings `turbovec.graph_ef`, `turbovec.graph_build_partitions` and
+  `turbovec.warn_on_rebuild` (which never had an effect).  A configuration that
+  still sets them loads.
+
+### Deprecated
+
+- `turbovec_dump_id0()`, a leftover diagnostic.  Use `turbovec_check()`.
+
+### Migration
+
+`ALTER EXTENSION pg_turbovec UPDATE TO '2.18.0';`, then reconnect pooled
+sessions.  No REINDEX is needed.
+
 ## [2.17.2] — 2026-12-30
 
 PATCH: **several ways an index could silently miss rows, become corrupt, or

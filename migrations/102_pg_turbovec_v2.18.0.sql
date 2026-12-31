@@ -1,0 +1,7 @@
+-- pg_turbovec v2.18.0
+--
+-- MINOR: the deprecated graph index kind is gone; existing graph indexes keep
+-- working as flat ones, with no REINDEX.  Queries without ORDER BY no longer
+-- return nothing when sequential scans are disabled.  See CHANGELOG.md.
+--
+-- No wire-format change (v8) and no SQL object change.

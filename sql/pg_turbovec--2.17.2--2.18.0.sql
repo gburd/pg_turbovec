@@ -1,0 +1,5 @@
+-- pg_turbovec upgrade 2.17.2 -> 2.18.0
+-- Run automatically by `ALTER EXTENSION pg_turbovec UPDATE TO '2.18.0';`.
+--
+-- No new or changed SQL objects.  v2.18.0 removes the graph index kind and
+-- three settings.  Intentionally empty apart from this comment.

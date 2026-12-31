@@ -89,19 +89,15 @@ done
 # 3. Documented test counts must agree with each other.
 # ----------------------------------------------------------------------
 
-# "<passed> / <ignored>" per major in docs/PG_VERSION_SUPPORT.md.  One test
-# exists only on PostgreSQL 18 and later (disabled plan nodes), so there are
-# two groups; AGENTS.md states the lower count.
-counts() { grep -E "$1" docs/PG_VERSION_SUPPORT.md | grep -oE '[0-9]+ passed / [0-9]+ ignored' | sort -u; }
-lo=$(counts '^\| 1[3-7]\.')
-hi=$(counts '^\| (1[89]|[2-9][0-9])\.')
+# "<passed> / <ignored>" is the same for every major.
+count=$(grep -E '^\| [0-9]+\.' docs/PG_VERSION_SUPPORT.md | grep -oE '[0-9]+ passed / [0-9]+ ignored' | sort -u)
 agents=$(grep -oE 'current count: [0-9]+ passed' AGENTS.md | grep -oE '[0-9]+ passed')
-if [ "$(printf '%s\n' "$lo" | wc -l)" != 1 ] || [ "$(printf '%s\n' "$hi" | wc -l)" != 1 ]; then
-    fail "docs/PG_VERSION_SUPPORT.md test counts differ within a group: PG 13-17 [$(echo "$lo" | paste -sd ';')], PG 18+ [$(echo "$hi" | paste -sd ';')]"
-elif ! grep -qE "^The test count \(\*\*$lo\*\*" docs/PG_VERSION_SUPPORT.md; then
-    fail "docs/PG_VERSION_SUPPORT.md: the prose above the table does not say \"$lo\""
-elif [ "$agents" != "${lo% / *}" ]; then
-    fail "AGENTS.md says \"$agents\", docs/PG_VERSION_SUPPORT.md \"$lo\""
+if [ "$(printf '%s\n' "$count" | wc -l)" != 1 ]; then
+    fail "docs/PG_VERSION_SUPPORT.md test counts differ: $(echo "$count" | paste -sd ';')"
+elif ! grep -qE "^The test count .*\*\*$count\*\*" docs/PG_VERSION_SUPPORT.md; then
+    fail "docs/PG_VERSION_SUPPORT.md: the prose above the table does not say \"$count\""
+elif [ "$agents" != "${count%% /*}" ]; then
+    fail "AGENTS.md says \"$agents\", docs/PG_VERSION_SUPPORT.md \"$count\""
 fi
 
 # ----------------------------------------------------------------------

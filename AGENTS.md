@@ -133,7 +133,7 @@ backward-compatibly (a v4 binary reads v3 indexes as flat, no
 REINDEX). Future majors should attempt to remain online-upgradable
 from the 1.x line unless the cost of doing so is prohibitive.
 
-### Current (as of v2.17.2, 2026-12-30)
+### Current (as of v2.18.0, 2026-12-31)
 
 `docs/UPGRADING.md` holds the authoritative, per-release migration matrix —
 it is updated every release and drift-check enforces that. The summary:
@@ -152,13 +152,14 @@ it is updated every release and drift-check enforces that. The summary:
 | 2.16.4      | 2.17.0 | `ALTER EXTENSION` only — no REINDEX. **MINOR: filter column + cancellable IVF build.** `USING turbovec (emb, col)` + a btree on col narrows a `WHERE col = v` scan to the btree's matches (exact up to `filter_exact_max`, else masked with IVF probes/window widened by 1/selectivity); nothing stored, no writer/VACUUM/wire change. IVF coarse training polls for cancel per batch/iteration (fork carry #8 `e3d6bb5`). +7 opclasses, `last_filter_mode()`, +2 GUCs. |
 | 2.17.0      | 2.17.1 | `ALTER EXTENSION` only — no REINDEX by the upgrade. **PATCH:** the deferred commit-time flush (`xact.rs::flush_target`) skips a dropped index and follows storage another index took over in the transaction (PG19 `REPACK (CONCURRENTLY)`, ALTER COLUMN TYPE keeping the index); a dirty cache entry follows its index to copied storage (`SET TABLESPACE`); a rebuild in a rolled-back savepoint restores the pending rows. REINDEX an index that took `INSERT; SET TABLESPACE; INSERT`, or a savepoint-rolled-back REINDEX/TRUNCATE after inserts, in one transaction on 2.15.2–2.17.0. |
 | 2.17.1      | 2.17.2 | `ALTER EXTENSION`; REINDEX only indexes already damaged (list in `docs/UPGRADING.md`). **PATCH:** IVF rows on reused TIDs, 1-bit writes dropping other indexes' rows, PREPARE TRANSACTION, `bit_width` changes, interrupted commits, standby reads, `search_path` hijack. |
+| 2.17.2      | 2.18.0 | `ALTER EXTENSION` only, no REINDEX. **MINOR:** graph kind removed (old graph indexes are scanned as flat), queries without ORDER BY no longer come back empty with `enable_seqscan = off`, 3 GUCs gone. |
 
 One exception worth knowing: a **`bit_width = 1`** index created before
 v2.7.0 that took inserts after a VACUUM should be `REINDEX`ed — v2.7.0 fixed
 a tombstone-resurrection bug in the BQ insert path. 2/3/4-bit was never
 affected.
 
-### Where the project actually is (v2.17.2)
+### Where the project actually is (v2.18.0)
 
 Per-release detail lives in `CHANGELOG.md`; this section is only what an
 agent needs to orient. Do not add release blurbs here — they go stale and
@@ -175,11 +176,12 @@ the flat VACUUM swap-remove is already at MAX_GENERIC_XLOG_PAGES.
 **Index kinds.** `flat` (default) · `IVF` (`WITH (lists = N)`, out-of-core
 end-to-end since v1.13.0) · `ColBERT` (multivector) · `1-bit sign-BQ`
 (`WITH (bit_width = 1)`, v2.6.0, composable with IVF since v2.7.0) ·
-**`graph` — DEPRECATED in v2.5.0**, build-path removal scheduled. The graph
-kind emits a deprecation WARNING; measured at *matched recall* it lost on
-every user-visible axis at every scale reached, so do not invest in it. Its
-techniques were kept: `turbovec.graph_ef`, `pack::repack`, and the
-`coarse_graph` centroid navigation IVF relies on.
+~~`graph`~~ (removed in v2.18.0: at matched recall it lost to flat and IVF on
+every axis). The `graph` option is accepted and ignored. An old graph index
+(`KIND_GRAPH`) is scanned as flat, bitmap included; its first write makes it an
+ordinary flat index (`relfile::retire_tombstoned`). **A flat index must never
+carry a tombstone bitmap**: VACUUM moves its rows without looking for one.
+`coarse_graph` (IVF centroid navigation) is unrelated and stays.
 
 **Which to recommend:** flat below ~1M vectors, `WITH (lists = N)` at scale.
 It is IVF, not the graph, that beats flat's O(n) wall. For 1-bit: only when
@@ -532,8 +534,8 @@ Every tagged release must:
 1. Have an entry in `CHANGELOG.md` with the date and a Migration
    section describing the upgrade action.
 2. Have a corresponding migration file in `migrations/`, even if empty.
-3. Pass `cargo pgrx test pg16` cleanly (current count: 514 passed (515 on PG 18+),
-   9 ignored, uniform across every CI leg pg13-19).
+3. Pass `cargo pgrx test pg16` cleanly (current count: 496 passed, 3 ignored,
+   the same on 13, 16 and 19).
 4. Pass `bash scripts/drift-check.sh`.
 5. Be tagged AND pushed to BOTH `origin` (Codeberg) and `github`
    (mirror). Use `git push origin vX.Y.Z` and `git push github vX.Y.Z`.

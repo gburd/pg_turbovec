@@ -144,6 +144,9 @@ GRANT SELECT ON turbovec.partition_summary TO app;
 GRANT SELECT, INSERT, DELETE ON turbovec.partition_summary TO loader;
 ```
 
+The refresh reads each partition by name, so `loader` also needs SELECT on
+the partitions themselves.  SELECT on the parent table does not cover them.
+
 Do not grant SELECT on `turbovec.partition_summary` to PUBLIC.  It holds the
 mean vector of every summarized partition in the database, so any role could
 read a digest of tables it has no access to.  Row security on the

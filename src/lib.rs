@@ -65,6 +65,20 @@ pub extern "C-unwind" fn _PG_init() {
     guc::register_gucs();
 }
 
+/// Raise `message` with a HINT line.  (The fourth argument of `ereport!` is
+/// the DETAIL line.)
+#[track_caller]
+pub(crate) fn report_with_hint(
+    level: PgLogLevel,
+    code: PgSqlErrorCode,
+    message: impl Into<String>,
+    hint: impl Into<String>,
+) {
+    pgrx::pg_sys::panic::ErrorReport::new(code, message.into(), "")
+        .set_hint(hint)
+        .report(level);
+}
+
 /// Returns the version string for the extension.
 #[pg_extern(immutable, parallel_safe)]
 fn turbovec_version() -> &'static str {

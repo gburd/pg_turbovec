@@ -63,7 +63,7 @@
         cargoLock = {
           lockFile = ./Cargo.lock;
           outputHashes = {
-            "turbovec-1.1.2" = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+            "turbovec-1.1.2" = "sha256-kunRRvZ0uU/hQ6GFzvpEsumHtZAZ82Hfn6B0g2RJw/w=";
           };
         };
 

@@ -199,21 +199,29 @@ pub extern "C" fn pg_finfo_turbovec_index_handler_v2_19() -> &'static pg_sys::Pg
     pg_finfo_turbovec_index_handler_wrapper()
 }
 
-/// Makes every session look the index handlers up again.  The upgrade script
-/// calls it after changing ours, since a session keeps the handler's answer
-/// with each index it has open.
+/// `forget_index_handler(index oid)`: makes every session look up the handler
+/// of this index again.  The upgrade script calls it after changing ours,
+/// since a session keeps the handler's answer with each index it has open.
+///
+/// The lock waits for open scans to end (on a standby, it cancels them),
+/// because PostgreSQL keeps the old answer for an index that is in use.
 #[pg_guard]
 #[unsafe(no_mangle)]
-pub extern "C-unwind" fn turbovec_forget_index_handlers(
-    _fcinfo: pg_sys::FunctionCallInfo,
+pub extern "C-unwind" fn turbovec_forget_index_handler(
+    fcinfo: pg_sys::FunctionCallInfo,
 ) -> pg_sys::Datum {
-    unsafe { pg_sys::CacheInvalidateRelcacheAll() };
+    unsafe {
+        let index = pgrx::fcinfo::pg_getarg::<pg_sys::Oid>(fcinfo, 0)
+            .unwrap_or_else(|| error!("turbovec: forget_index_handler needs an index"));
+        pg_sys::LockRelationOid(index, pg_sys::AccessExclusiveLock as i32);
+        pg_sys::CacheInvalidateRelcacheAll();
+    }
     pg_sys::Datum::from(0)
 }
 
 #[unsafe(no_mangle)]
 #[doc(hidden)]
-pub extern "C" fn pg_finfo_turbovec_forget_index_handlers() -> &'static pg_sys::Pg_finfo_record {
+pub extern "C" fn pg_finfo_turbovec_forget_index_handler() -> &'static pg_sys::Pg_finfo_record {
     pg_finfo_turbovec_index_handler_wrapper()
 }
 

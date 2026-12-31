@@ -19,7 +19,7 @@
 //! involved.  The executor rechecks the qual against every returned heap
 //! tuple (`xs_recheck = true`), so a TID set that is wider than the true
 //! match set can only cost time, never correctness.  The match set must
-//! never be NARROWER than the rows the scan's snapshot can see.  A bitmap
+//! never be NARROWER than the rows the scan's snapshot can see.  A
 //! scan of a full (not partial) btree on the column returns every index
 //! entry whose key matches, live or dead, so it is a superset of the visible
 //! matches, including this transaction's own inserts; `usable_btree` lists
@@ -177,13 +177,19 @@ pub(crate) unsafe fn collect_matches(
     };
     let heap_attno = filter_heap_attno(index_rel)?;
     let ops: Vec<pg_sys::Oid> = keys.iter().map(|k| key_operator(index_rel, k)).collect();
-    let Some(rel) = open_btree(index_rel, heap_attno, keys, &ops, *btree) else {
+    let heap = pg_sys::table_open(
+        (*(*index_rel).rd_index).indrelid,
+        pg_sys::AccessShareLock as i32,
+    );
+    let Some(rel) = open_btree(heap, heap_attno, keys, &ops, *btree) else {
+        pg_sys::table_close(heap, pg_sys::AccessShareLock as i32);
         warn_fallback(index_rel, heap_attno, Fallback::NoBtree);
         return None;
     };
     *btree = Some((*rel).rd_id);
-    let set = scan_btree(rel, keys, &ops, snapshot, cap);
+    let set = scan_btree(heap, rel, keys, &ops, snapshot, cap);
     pg_sys::index_close(rel, pg_sys::AccessShareLock as i32);
+    pg_sys::table_close(heap, pg_sys::AccessShareLock as i32);
     if set.is_none() {
         warn_fallback(index_rel, heap_attno, Fallback::TooMany);
     }
@@ -202,12 +208,12 @@ unsafe fn filter_heap_attno(index_rel: pg_sys::Relation) -> Option<i16> {
     (attno > 0).then_some(attno)
 }
 
-/// Open and lock a btree that can look `keys` up on column `attno` of the
-/// table `index_rel` is on; `ops` holds each key's operator.  Tries `last`,
+/// Open and lock a btree that can look `keys` up on column `attno` of
+/// `heap`; `ops` holds each key's operator.  Tries `last`,
 /// the one an earlier scan of this query used, first.  It must pass the same
 /// test again, since a REINDEX may have rebuilt it meanwhile.
 unsafe fn open_btree(
-    index_rel: pg_sys::Relation,
+    heap: pg_sys::Relation,
     attno: i16,
     keys: &[pg_sys::ScanKeyData],
     ops: &[pg_sys::Oid],
@@ -224,13 +230,10 @@ unsafe fn open_btree(
     if let Some(rel) = last.and_then(open_if_usable) {
         return Some(rel);
     }
-    let heap_oid = (*(*index_rel).rd_index).indrelid;
-    let heap = pg_sys::table_open(heap_oid, pg_sys::AccessShareLock as i32);
     let list = pg_sys::RelationGetIndexList(heap);
     let found =
         (0..pg_sys::list_length(list)).find_map(|i| open_if_usable(pg_sys::list_nth_oid(list, i)));
     pg_sys::list_free(list);
-    pg_sys::table_close(heap, pg_sys::AccessShareLock as i32);
     found
 }
 
@@ -295,11 +298,10 @@ pub(crate) unsafe fn index_xmin_is_old_enough(rel: pg_sys::Relation) -> bool {
 }
 
 /// Run `keys` over the first column of `btree` and collect the heap TIDs, or
-/// `None` once more than `cap` match.  Uses the bitmap interface, which
-/// returns every TID whose index entry matches without fetching heap tuples;
-/// a bitmap that went lossy past `work_mem` cannot list its TIDs, so that
-/// also reports `None` (post-filter).
+/// `None` once more than `cap` match.  Reads index entries only, dead ones
+/// included; no heap tuple is fetched.
 unsafe fn scan_btree(
+    heap: pg_sys::Relation,
     btree: pg_sys::Relation,
     keys: &[pg_sys::ScanKeyData],
     ops: &[pg_sys::Oid],
@@ -323,7 +325,7 @@ unsafe fn scan_btree(
         btree_keys.push(out);
     }
     let nkeys = btree_keys.len() as i32;
-    let scan = begin_bitmap_scan(btree, snapshot, nkeys);
+    let scan = begin_scan(heap, btree, snapshot, nkeys);
     pg_sys::index_rescan(
         scan,
         btree_keys.as_mut_ptr(),
@@ -331,101 +333,30 @@ unsafe fn scan_btree(
         std::ptr::null_mut(),
         0,
     );
-    let tbm = pg_sys::tbm_create(
-        (pg_sys::work_mem as usize * 1024) as _,
-        std::ptr::null_mut(),
-    );
-    pg_sys::index_getbitmap(scan, tbm);
+    let mut set = TidSet::default();
+    while set.len() <= cap {
+        let tid = pg_sys::index_getnext_tid(scan, pg_sys::ScanDirection::ForwardScanDirection);
+        if tid.is_null() {
+            break;
+        }
+        set.insert(pgrx::itemptr::item_pointer_to_u64(*tid));
+    }
     pg_sys::index_endscan(scan);
-    let set = bitmap_tids(tbm, cap);
-    pg_sys::tbm_free(tbm);
-    set
+    (set.len() <= cap).then_some(set)
 }
 
-#[cfg(any(feature = "pg18", feature = "pg19"))]
-unsafe fn begin_bitmap_scan(
+unsafe fn begin_scan(
+    heap: pg_sys::Relation,
     btree: pg_sys::Relation,
     snapshot: pg_sys::Snapshot,
     nkeys: i32,
 ) -> pg_sys::IndexScanDesc {
-    pg_sys::index_beginscan_bitmap(btree, snapshot, std::ptr::null_mut(), nkeys)
-}
-
-#[cfg(not(any(feature = "pg18", feature = "pg19")))]
-unsafe fn begin_bitmap_scan(
-    btree: pg_sys::Relation,
-    snapshot: pg_sys::Snapshot,
-    nkeys: i32,
-) -> pg_sys::IndexScanDesc {
-    pg_sys::index_beginscan_bitmap(btree, snapshot, nkeys)
-}
-
-/// Drain a TID bitmap into slot ids; `None` past `cap` or on a lossy page.
-#[cfg(any(feature = "pg18", feature = "pg19"))]
-unsafe fn bitmap_tids(tbm: *mut pg_sys::TIDBitmap, cap: usize) -> Option<TidSet> {
-    let mut set = TidSet::default();
-    let iter = pg_sys::tbm_begin_private_iterate(tbm);
-    let mut res: pg_sys::TBMIterateResult = std::mem::zeroed();
-    // `MaxHeapTuplesPerPage` is a C macro pgrx does not bind; one line
-    // pointer is 4 bytes, so a page cannot list more than `BLCKSZ / 4`.
-    let mut offsets = [0 as pg_sys::OffsetNumber; pg_sys::BLCKSZ as usize / 4];
-    let mut ok = true;
-    while pg_sys::tbm_private_iterate(iter, &mut res) {
-        if res.lossy {
-            ok = false;
-            break;
-        }
-        let n =
-            pg_sys::tbm_extract_page_tuple(&mut res, offsets.as_mut_ptr(), offsets.len() as u32);
-        if !push_page(&mut set, res.blockno, &offsets[..n.max(0) as usize], cap) {
-            ok = false;
-            break;
-        }
-    }
-    pg_sys::tbm_end_private_iterate(iter);
-    ok.then_some(set)
-}
-
-#[cfg(not(any(feature = "pg18", feature = "pg19")))]
-unsafe fn bitmap_tids(tbm: *mut pg_sys::TIDBitmap, cap: usize) -> Option<TidSet> {
-    let mut set = TidSet::default();
-    let iter = pg_sys::tbm_begin_iterate(tbm);
-    let mut ok = true;
-    loop {
-        let res = pg_sys::tbm_iterate(iter);
-        if res.is_null() {
-            break;
-        }
-        // A lossy page reports ntuples = -1: its TIDs are not listed.
-        if (*res).ntuples < 0 {
-            ok = false;
-            break;
-        }
-        let offsets = (*res).offsets.as_slice((*res).ntuples as usize);
-        if !push_page(&mut set, (*res).blockno, offsets, cap) {
-            ok = false;
-            break;
-        }
-    }
-    pg_sys::tbm_end_iterate(iter);
-    ok.then_some(set)
-}
-
-/// Add one heap page's TIDs to `set`; false once it would exceed `cap`.
-fn push_page(set: &mut TidSet, block: u32, offsets: &[pg_sys::OffsetNumber], cap: usize) -> bool {
-    if set.len() + offsets.len() > cap {
-        return false;
-    }
-    for &off in offsets {
-        set.insert(tid_id(block, off));
-    }
-    true
-}
-
-/// The turbovec slot id of heap TID `(block, offset)`: the same encoding as
-/// `pgrx::itemptr::item_pointer_to_u64`, which every turbovec writer uses.
-pub(crate) fn tid_id(block: u32, offset: u16) -> u64 {
-    (u64::from(block) << 32) | u64::from(offset)
+    #[cfg(feature = "pg19")]
+    return pg_sys::index_beginscan(heap, btree, snapshot, std::ptr::null_mut(), nkeys, 0, 0);
+    #[cfg(feature = "pg18")]
+    return pg_sys::index_beginscan(heap, btree, snapshot, std::ptr::null_mut(), nkeys, 0);
+    #[cfg(not(any(feature = "pg18", feature = "pg19")))]
+    return pg_sys::index_beginscan(heap, btree, snapshot, nkeys, 0);
 }
 
 /// Why a filtered scan could not narrow and post-filters instead.
@@ -463,18 +394,18 @@ unsafe fn warn_fallback(index_rel: pg_sys::Relation, heap_attno: i16, why: Fallb
         Fallback::TooMany => (
             format!(
                 "turbovec index \"{name}\": the filter on \"{col}\" matches more rows than \
-                 turbovec.filter_max_matches (or than work_mem can list); it is applied after the \
+                 turbovec.filter_max_matches; it is applied after the \
                  vector search"
             ),
-            "Raise turbovec.filter_max_matches or work_mem if this filter should narrow the search."
+            "Raise turbovec.filter_max_matches if this filter should narrow the search."
                 .to_string(),
         ),
     };
-    ereport!(
+    crate::report_with_hint(
         PgLogLevel::WARNING,
         PgSqlErrorCode::ERRCODE_WARNING,
         msg,
-        hint
+        hint,
     );
 }
 
@@ -695,6 +626,36 @@ mod tests {
         }
     }
 
+    /// An index built `WITH (assign_dups > 1)` holds a row in several cells.
+    /// A scan must return each row once, and with a filter every match.
+    #[pg_test]
+    fn filter_column_soft_assignment_returns_each_row_once() {
+        use_turbovec();
+        filter_make_corpus("fc_dup");
+        Spi::run(
+            "CREATE INDEX fc_dup_idx ON fc_dup USING turbovec (emb vec_cosine_ops, tenant) \
+             WITH (bit_width = 4, lists = 64, assign_dups = 3)",
+        )
+        .unwrap();
+        no_other_plans();
+        Spi::run("SET enable_seqscan = off").unwrap();
+        for out_of_core in ["off", "on"] {
+            Spi::run(&format!("SET turbovec.out_of_core = {out_of_core}")).unwrap();
+            crate::cache::invalidate_all();
+            let q = "(SELECT emb FROM fc_dup WHERE id = 1234)";
+            let all = fetch_ids(&format!(
+                "SELECT id FROM fc_dup WHERE tenant = 7 ORDER BY emb <=> {q}"
+            ));
+            assert_eq!(all.len(), 100, "out_of_core = {out_of_core}");
+            assert_distinct_ids(&all);
+            let nearest = fetch_ids(&format!(
+                "SELECT id FROM fc_dup ORDER BY emb <=> {q} LIMIT 10"
+            ));
+            assert_eq!(nearest.len(), 10);
+            assert_distinct_ids(&nearest);
+        }
+    }
+
     /// Every rescan of a nested loop brings a new key; each must be answered
     /// for its own tenant.
     #[pg_test]
@@ -728,20 +689,5 @@ mod tests {
         });
         assert_eq!(got, vec![(5, 5); 20]);
         assert_eq!(last_report(), (FilterMode::Exact, 200));
-    }
-
-    #[test]
-    fn tid_id_matches_pgrx_encoding() {
-        let mut tid = pg_sys::ItemPointerData::default();
-        pgrx::itemptr::u64_to_item_pointer(tid_id(70_000, 12), &mut tid);
-        assert_eq!(pgrx::itemptr::item_pointer_get_both(tid), (70_000, 12));
-    }
-
-    #[test]
-    fn push_page_stops_at_cap() {
-        let mut set = TidSet::default();
-        assert!(push_page(&mut set, 1, &[1, 2, 3], 4));
-        assert!(!push_page(&mut set, 2, &[1, 2], 4));
-        assert_eq!(set.len(), 3);
     }
 }

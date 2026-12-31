@@ -285,13 +285,13 @@ unsafe fn ambulkdelete_relfile(
         if let Some(bad) = crate::index::scan::first_duplicate_id(&surviving) {
             relfile::unlock_relfile_write(index);
             let idx_name = crate::index::scan::index_relname(index);
-            pgrx::ereport!(
+            crate::report_with_hint(
                 pgrx::PgLogLevel::ERROR,
                 pgrx::PgSqlErrorCode::ERRCODE_DATA_CORRUPTED,
                 format!(
                     "turbovec VACUUM: refusing to shrink a corrupt .tvim id table in index \"{idx_name}\" (id {bad} appears in more than one slot after swap-remove)"
                 ),
-                format!("Run `REINDEX INDEX {idx_name};` to rebuild it from the heap.")
+                format!("Run `REINDEX INDEX {idx_name};` to rebuild it from the heap."),
             );
         }
     }

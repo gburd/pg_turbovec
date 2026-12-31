@@ -819,11 +819,11 @@ pub(crate) unsafe fn read_chain(
     // raise a clean, actionable ERROR instead. `rows_per_page == 0`
     // would divide-by-zero below, so treat it as corrupt too.
     if rows_per_page == 0 {
-        pgrx::ereport!(
+        crate::report_with_hint(
             pgrx::PgLogLevel::ERROR,
             pgrx::PgSqlErrorCode::ERRCODE_DATA_CORRUPTED,
             "turbovec: relfile chain has rows_per_page=0 (corrupt meta page)",
-            "REINDEX INDEX to rebuild from the heap."
+            "REINDEX INDEX to rebuild from the heap.",
         );
     }
     let pages_needed = (n_vectors as usize).div_ceil(rows_per_page as usize);
@@ -831,13 +831,13 @@ pub(crate) unsafe fn read_chain(
         pg_sys::RelationGetNumberOfBlocksInFork(rel, pg_sys::ForkNumber::MAIN_FORKNUM) as u64;
     let last_needed = first_blkno as u64 + pages_needed as u64;
     if last_needed > nblk {
-        pgrx::ereport!(
+        crate::report_with_hint(
             pgrx::PgLogLevel::ERROR,
             pgrx::PgSqlErrorCode::ERRCODE_DATA_CORRUPTED,
             format!(
                 "turbovec: relfile chain [blk {first_blkno}, +{pages_needed} pages] runs past the relation end ({nblk} blocks) — the meta page's n_vectors/offsets are inconsistent with the physical file (corrupt or truncated index)"
             ),
-            "REINDEX INDEX to rebuild from the heap."
+            "REINDEX INDEX to rebuild from the heap.",
         );
     }
     let mut remaining = total_bytes;
@@ -1625,7 +1625,7 @@ pub(crate) unsafe fn reconcile_and_write_flush(
                 if let Some(bad) = crate::index::scan::first_duplicate_id(&disk_ids) {
                     unlock_relfile_write(rel);
                     let idx_name = crate::index::scan::index_relname(rel);
-                    pgrx::ereport!(
+                    crate::report_with_hint(
                         pgrx::PgLogLevel::ERROR,
                         pgrx::PgSqlErrorCode::ERRCODE_DATA_CORRUPTED,
                         format!(
@@ -1633,7 +1633,7 @@ pub(crate) unsafe fn reconcile_and_write_flush(
                         ),
                         format!(
                             "Run `REINDEX INDEX {idx_name};` to rebuild it from the heap. This on-disk state was left by an older binary (pre-v1.29.4) whose in-place relfile rewrite could tear on `pg_terminate_backend`/cancel; v1.29.4 writes the meta page LAST so new flushes can no longer create it."
-                        )
+                        ),
                     );
                 }
             }

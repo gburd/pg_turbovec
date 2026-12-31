@@ -25,23 +25,32 @@ q -c "CREATE EXTENSION pg_turbovec VERSION '2.0.0'" -c "ALTER EXTENSION pg_turbo
 err=$(q -c "ALTER EXTENSION pg_turbovec UPDATE" 2>&1 || true)
 echo "$err" | grep -q "could not find function" || { echo "the update ran with the old library: $err"; exit 1; }
 
-# One session loads the old library and scans the index; then another session,
-# with the new one, updates the extension.
+# One session loads the old library and has a cursor open on the index while
+# another, with the new library, updates the extension.  The update must wait
+# for the cursor: PostgreSQL would keep the old handler for an index in use.
 cat > "$E2E_DIR/update.sh" <<UPDATE
 cp "$E2E_DIR/new.so" "$lib.tmp" && mv "$lib.tmp" "$lib"
 psql -X -q -v ON_ERROR_STOP=1 -c "ALTER EXTENSION pg_turbovec UPDATE"
+touch "$E2E_DIR/updated"
 UPDATE
 query="SELECT count(*) FROM (SELECT id FROM ol WHERE t > 3 ORDER BY emb <=> $(vec 1) LIMIT 5) s;"
 plan="SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off;"
 got=$(psql -X -q -A -t 2>&1 <<SQL
 $plan
+BEGIN;
+DECLARE c CURSOR FOR SELECT 'cursor' FROM ol ORDER BY emb <=> $(vec 1);
+FETCH 1 FROM c;
+\! bash $E2E_DIR/update.sh > $E2E_DIR/update.log 2>&1 &
+SELECT pg_sleep(2);
+\! test -e $E2E_DIR/updated && echo 'the update did not wait'
 $query
-\! bash $E2E_DIR/update.sh
+COMMIT;
+\! for i in \$(seq 100); do test -e $E2E_DIR/updated && break; sleep 0.1; done; cat $E2E_DIR/update.log
 $query
 SQL
 )
-expect "with the old library, before the update" "$(echo "$got" | head -1)" "5"
-echo "$got" | tail -n +2 | grep -q 'could not find function "turbovec_index_handler_v2_19"' || {
+expect "with the old library, before the update" "$(echo "$got" | grep -v '^$' | head -2 | tr '\n' ' ')" "cursor 5 "
+echo "$got" | tail -1 | grep -q 'could not find function "turbovec_index_handler_v2_19"' || {
     echo "with the old library, after the update, want an error: $got"; exit 1; }
 expect "with the new library" "$(q -c "$plan" -c "$query")" "5"
 export PGDATABASE=postgres

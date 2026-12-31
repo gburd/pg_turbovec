@@ -8,11 +8,14 @@
 CREATE OR REPLACE FUNCTION turbovec_index_handler(internal) RETURNS index_am_handler
     AS 'MODULE_PATHNAME', 'turbovec_index_handler_v2_19'
     LANGUAGE c;
-CREATE FUNCTION forget_index_handlers() RETURNS void
-    AS 'MODULE_PATHNAME', 'turbovec_forget_index_handlers'
-    LANGUAGE c;
-SELECT forget_index_handlers();
-DROP FUNCTION forget_index_handlers();
+-- Locks every turbovec index, so this waits for the transactions that use one.
+CREATE FUNCTION forget_index_handler(oid) RETURNS void
+    AS 'MODULE_PATHNAME', 'turbovec_forget_index_handler'
+    LANGUAGE c STRICT;
+SELECT forget_index_handler(c.oid)
+  FROM pg_catalog.pg_class c JOIN pg_catalog.pg_am a ON a.oid = c.relam
+ WHERE a.amname = 'turbovec';
+DROP FUNCTION forget_index_handler(oid);
 
 -- Filter column: range conditions, and the timestamp types.
 ALTER OPERATOR FAMILY filter_integer_ops USING turbovec ADD

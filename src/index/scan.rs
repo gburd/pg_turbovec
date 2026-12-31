@@ -112,7 +112,7 @@ pub(crate) fn first_duplicate_id(ids: &[u64]) -> Option<u64> {
 pub(crate) unsafe fn assert_ids_unique_or_reindex(rel: pg_sys::Relation, ids: &[u64]) {
     if let Some(id) = first_duplicate_id(ids) {
         let idx_name = index_relname(rel);
-        ereport!(
+        crate::report_with_hint(
             PgLogLevel::ERROR,
             PgSqlErrorCode::ERRCODE_DATA_CORRUPTED,
             format!(
@@ -120,7 +120,7 @@ pub(crate) unsafe fn assert_ids_unique_or_reindex(rel: pg_sys::Relation, ids: &[
             ),
             format!(
                 "Run `REINDEX INDEX {idx_name};` to rebuild it from the heap. Duplicate ids can be left by an unclean shutdown or `pg_resetwal`; the rebuilt index is a clean bijection. See docs/UPGRADING.md."
-            )
+            ),
         );
     }
 }
@@ -151,13 +151,13 @@ unsafe fn warn_index_degraded(rel: pg_sys::Relation, indexrelid: pg_sys::Oid) {
                 .into_owned()
         }
     };
-    ereport!(
+    crate::report_with_hint(
         PgLogLevel::WARNING,
         PgSqlErrorCode::ERRCODE_WARNING,
         format!(
             "turbovec index \"{name}\" was built WITH (lists > 0) but has degraded to a flat scan after VACUUM"
         ),
-        "REINDEX INDEX to restore IVF (cell-restricted) query performance. See docs/PRODUCTION.md."
+        "REINDEX INDEX to restore IVF (cell-restricted) query performance. See docs/PRODUCTION.md.",
     );
 }
 
@@ -190,7 +190,7 @@ pub(crate) struct ScanOpaque {
     /// Number of live vectors in the index (`arc.read().len()`),
     /// cached so refills don't re-lock.
     n_live: usize,
-    /// TIDs already emitted to the executor, across all refill
+    /// TIDs already added to `results`, across all refill
     /// batches. Used to dedup: `search(query, 2k)` re-ranks the whole
     /// corpus with `sort_unstable`, so the top-`2k` is NOT guaranteed
     /// to contain the previous top-`k` as a stable prefix when scores
@@ -303,7 +303,7 @@ pub(crate) unsafe extern "C-unwind" fn ambeginscan(
         };
         match &relfile_meta {
             None => {
-                ereport!(
+                crate::report_with_hint(
                     PgLogLevel::ERROR,
                     PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!(
@@ -311,7 +311,7 @@ pub(crate) unsafe extern "C-unwind" fn ambeginscan(
                     ),
                     format!(
                         "Run `REINDEX INDEX {idx_name};` to migrate the index to the v1.27.0 wire format."
-                    )
+                    ),
                 );
             }
             // Phase Q-0: any pre-v7 index (v1..v6) is unreadable. This
@@ -332,11 +332,11 @@ pub(crate) unsafe extern "C-unwind" fn ambeginscan(
             // persistent index directly (cache / relfile) and never
             // enters `ambeginscan`.
             Some(m) if m.is_colbert() => {
-                ereport!(
+                crate::report_with_hint(
                     PgLogLevel::ERROR,
                     PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
                     "this is a ColBERT (multivector) turbovec index; it has no ORDER BY semantics",
-                    "Query it with turbovec.colbert_search(rel, id_col, token_col, query, k), not an ORDER BY <=> scan."
+                    "Query it with turbovec.colbert_search(rel, id_col, token_col, query, k), not an ORDER BY <=> scan.",
                 );
             }
             _ => {}
@@ -411,11 +411,11 @@ pub(crate) unsafe extern "C-unwind" fn amrescan(
     // `amcostestimate` keeps the planner away from such a scan.  An empty result
     // would be wrong, since the rows exist, so refuse.
     if norderbys < 1 || orderbys.is_null() {
-        ereport!(
+        crate::report_with_hint(
             PgLogLevel::ERROR,
             PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
             "a turbovec index can only serve a query with ORDER BY on the vector column",
-            "Re-enable the plan types you disabled (e.g., enable_seqscan); for a filter alone, create a btree index on its column."
+            "Re-enable the plan types you disabled (e.g., enable_seqscan); for a filter alone, create a btree index on its column.",
         );
     }
     let order = orderbys.add(0);
@@ -781,7 +781,6 @@ pub(crate) unsafe extern "C-unwind" fn amgettuple(
         (&(*opaque).distances)[cursor]
     };
     (*opaque).cursor += 1;
-    (*opaque).emitted.insert(id);
     pgrx::itemptr::u64_to_item_pointer(id, &mut (*scan).xs_heaptid);
 
     // The executor's reorder-queue path (`IndexNextWithReorder` in
@@ -865,7 +864,7 @@ pub(crate) unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
 
 /// Raise the error for an index written by a release before 2.0.0.
 pub(crate) fn reject_legacy(idx_name: &str, meta: &crate::index::page::MetaPageData) {
-    ereport!(
+    crate::report_with_hint(
         PgLogLevel::ERROR,
         PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
         format!(
@@ -874,7 +873,7 @@ pub(crate) fn reject_legacy(idx_name: &str, meta: &crate::index::page::MetaPageD
         ),
         format!(
             "Run `REINDEX INDEX {idx_name};` to rebuild it under the v8 wire format (rebuilt from the heap; there is no in-place migration). See docs/UPGRADING.md."
-        )
+        ),
     );
 }
 
@@ -1042,11 +1041,11 @@ unsafe fn install_bq_index(
     // must be centred by the SAME vector the corpus was. Refuse rather
     // than silently return garbage (the documented R@10 = 0.0 footgun).
     if n > 0 && mean.len() != meta.dim as usize {
-        ereport!(
+        crate::report_with_hint(
             PgLogLevel::ERROR,
             PgSqlErrorCode::ERRCODE_DATA_CORRUPTED,
             "turbovec: this 1-bit (binary quantization) index is missing its corpus-mean vector",
-            "The index cannot be scanned without it. Run REINDEX INDEX on this index to rebuild it from the heap."
+            "The index cannot be scanned without it. Run REINDEX INDEX on this index to rebuild it from the heap.",
         );
     }
     let bq = cache::BqIndex::new(codes, ids, mean, meta.dim as usize, tombstones).with_cells(cells);
@@ -1422,7 +1421,14 @@ unsafe fn apply_filter(
     }
     (*opaque).allow = Some(allow);
     let exact_max = crate::guc::FILTER_EXACT_MAX.get().max(0) as usize;
-    let (mode, k, probes) = filtered_search_shape(n_match, n_live, k, probes, exact_max);
+    let (mode, mut k, probes) = filtered_search_shape(n_match, n_live, k, probes, exact_max);
+    if mode == FilterMode::Exact {
+        // An index built `WITH (assign_dups > 1)` holds a row several times,
+        // and "every match" means every one of its entries.
+        k = k
+            .saturating_mul(crate::index::options::MAX_ASSIGN_DUPS as usize)
+            .min(n_live);
+    }
     record(FilterReport {
         mode,
         matches: n_match as u64,
@@ -1638,14 +1644,15 @@ fn flat_search(
 /// emitted to the current batch (`results` / `distances`), converting
 /// turbovec cosine scores to executor-facing distances. Used for both
 /// the initial search and every iterative refill. Skipping
-/// already-emitted TIDs is what makes refills dedup-safe regardless of
-/// turbovec's `search(q, 2k)` prefix (in)stability.
+/// TIDs seen before is what makes refills dedup-safe regardless of
+/// turbovec's `search(q, 2k)` prefix (in)stability, and hides that an index
+/// built `WITH (assign_dups > 1)` holds a row several times.
 #[inline]
 unsafe fn populate_batch(opaque: *mut ScanOpaque, scores: &[f32], ids: &[u64]) {
     for (s, id) in scores.iter().zip(ids.iter()) {
         // A retired slot names no heap row.  Scans that apply the tombstone
         // bitmap never see one; this transaction's own copy does.
-        if (*opaque).emitted.contains(id) || relfile::is_retired_id(*id) {
+        if relfile::is_retired_id(*id) || !(*opaque).emitted.insert(*id) {
             continue;
         }
         (*opaque).results.push(*id);

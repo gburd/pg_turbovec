@@ -355,7 +355,7 @@ pub(crate) unsafe fn load_mutable_from_disk(
                     if meta.lists > 0 {
                         let idx_name =
                             crate::index::scan::index_relname(index_relation);
-                        pgrx::ereport!(
+                        crate::report_with_hint(
                             pgrx::PgLogLevel::ERROR,
                             pgrx::PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
                             format!(

@@ -403,6 +403,9 @@ pub struct CentroidGraph {
     /// cell's range; not distance-sorted — [`graph_probe`] scores
     /// them itself).
     neighbors: Vec<u32>,
+    /// The lowest cell of every connected component, ascending.  Centroids in
+    /// tight, far apart groups have no edges between the groups.
+    entries: Vec<u32>,
 }
 
 impl CentroidGraph {
@@ -441,6 +444,7 @@ pub fn build_centroid_graph(centroids: &[f32], lists: usize, dim: usize) -> Cent
         return CentroidGraph {
             offsets: vec![0u32; lists + 1],
             neighbors: Vec::new(),
+            entries: (0..lists as u32).collect(),
         };
     }
 
@@ -489,7 +493,28 @@ pub fn build_centroid_graph(centroids: &[f32], lists: usize, dim: usize) -> Cent
         offsets[i] += offsets[i - 1];
     }
     let neighbors: Vec<u32> = edges.into_iter().map(|(_, to)| to).collect();
-    CentroidGraph { offsets, neighbors }
+    let mut graph = CentroidGraph {
+        offsets,
+        neighbors,
+        entries: Vec::new(),
+    };
+    let mut reached = vec![false; lists];
+    for c in 0..lists {
+        if reached[c] {
+            continue;
+        }
+        graph.entries.push(c as u32);
+        reached[c] = true;
+        let mut open = vec![c];
+        while let Some(at) = open.pop() {
+            for &nb in graph.neighbors_of(at) {
+                if !std::mem::replace(&mut reached[nb as usize], true) {
+                    open.push(nb as usize);
+                }
+            }
+        }
+    }
+    graph
 }
 
 /// Beam width multiplier for [`graph_probe`]'s greedy search relative
@@ -508,6 +533,12 @@ const GRAPH_EF_MULTIPLIER: usize = 4;
 /// widely enough to be safe; see [`GRAPH_EF_MULTIPLIER`].
 const GRAPH_EF_FLOOR: usize = 32;
 
+fn graph_beam(nprobe: usize) -> usize {
+    nprobe
+        .saturating_mul(GRAPH_EF_MULTIPLIER)
+        .max(GRAPH_EF_FLOOR)
+}
+
 /// Greedy graph search for the `nprobe` nearest cells to
 /// `query_rotated`, navigating [`CentroidGraph`] instead of scanning
 /// every centroid ([`coarse_probe`]'s `O(lists*dim)`). Classic
@@ -524,8 +555,7 @@ const GRAPH_EF_FLOOR: usize = 32;
 /// entry point always visits cells in the same order and returns the
 /// same result (no query-time parallelism, no hash-map iteration).
 ///
-/// `entry` must be `< lists`; the caller ([`coarse_probe_dispatch`])
-/// always passes `0`. `ef` is `(nprobe * GRAPH_EF_MULTIPLIER).max(GRAPH_EF_FLOOR)`,
+/// `entry` must be `< lists`; only cells connected to it are found. `ef` is `(nprobe * GRAPH_EF_MULTIPLIER).max(GRAPH_EF_FLOOR)`,
 /// clamped to `lists`.
 pub fn graph_probe(
     graph: &CentroidGraph,
@@ -542,9 +572,7 @@ pub fn graph_probe(
     if lists == 0 {
         return Vec::new();
     }
-    let ef = (nprobe.saturating_mul(GRAPH_EF_MULTIPLIER))
-        .max(GRAPH_EF_FLOOR)
-        .min(lists);
+    let ef = graph_beam(nprobe).min(lists);
     let entry = (entry as usize).min(lists - 1);
 
     // (dist, id) ordering shared by every heap below: ascending
@@ -646,14 +674,12 @@ pub fn graph_probe(
     out.into_iter().map(|(_, c)| c).collect()
 }
 
-/// Dispatch coarse-cell selection to the graph-navigated
-/// [`graph_probe`] when a [`CentroidGraph`] is available, else fall
-/// back to the exact linear [`coarse_probe`]. This is the single
-/// call site callers (`OocIvfIndex::coarse_probe_cells`,
-/// `ivf_setup_and_search`) should use; it keeps the small-`lists`
-/// fallback (`graph = None`, e.g. below [`GRAPH_MIN_LISTS`] under
-/// `turbovec.coarse_graph = auto`) and the forced-off case
-/// (`turbovec.coarse_graph = off`) both correct with one code path.
+/// The `nprobe` cells nearest to `query_rotated`: through the graph if there
+/// is one and it visits fewer cells than the exact scan of [`coarse_probe`].
+///
+/// Each connected component of the graph is searched on its own, since a
+/// search cannot leave the one it starts in.  When a caller asks for every
+/// cell, the exact scan always wins, so none can be left out.
 pub fn coarse_probe_dispatch(
     centroids: &[f32],
     lists: usize,
@@ -662,10 +688,22 @@ pub fn coarse_probe_dispatch(
     nprobe: usize,
     graph: Option<&CentroidGraph>,
 ) -> Vec<u32> {
-    match graph {
-        Some(g) => graph_probe(g, centroids, lists, dim, query_rotated, nprobe, 0),
-        None => coarse_probe(centroids, lists, dim, query_rotated, nprobe),
-    }
+    let Some(g) = graph.filter(|g| g.entries.len().saturating_mul(graph_beam(nprobe)) < lists)
+    else {
+        return coarse_probe(centroids, lists, dim, query_rotated, nprobe);
+    };
+    let mut found: Vec<(f32, u32)> = g
+        .entries
+        .iter()
+        .flat_map(|&entry| graph_probe(g, centroids, lists, dim, query_rotated, nprobe, entry))
+        .map(|c| {
+            let at = c as usize * dim;
+            (sq_dist(query_rotated, &centroids[at..at + dim]), c)
+        })
+        .collect();
+    found.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    found.truncate(nprobe);
+    found.into_iter().map(|(_, c)| c).collect()
 }
 
 /// Materialize turbovec 1.0.0's block-Hadamard rotation
@@ -3087,5 +3125,40 @@ mod tests {
             exact_set, graph_set,
             "Some(graph) must match the linear scan's SET"
         );
+    }
+
+    /// Cells in tight, far apart groups give a graph without edges between
+    /// the groups.  A probe must find cells in the group nearest to the query,
+    /// and every cell when all are asked for.
+    #[test]
+    fn coarse_probe_dispatch_reaches_every_group_of_cells() {
+        let (groups, per_group, dim) = (8usize, 256usize, 4usize);
+        let lists = groups * per_group;
+        let centroids: Vec<f32> = (0..lists)
+            .flat_map(|c| {
+                let group = (c % groups) as f32 * 1000.0;
+                (0..dim).map(move |j| group + ((c * 31 + j * 17) as f32 * 0.7).sin())
+            })
+            .collect();
+        let graph = build_centroid_graph(&centroids, lists, dim);
+        assert_eq!(
+            graph.entries.len(),
+            groups,
+            "the fixture must be disconnected"
+        );
+        for group in 0..groups {
+            let q = vec![group as f32 * 1000.0; dim];
+            for nprobe in [1, 8] {
+                let found = coarse_probe_dispatch(&centroids, lists, dim, &q, nprobe, Some(&graph));
+                assert_eq!(found.len(), nprobe);
+                assert!(
+                    found.iter().all(|&c| c as usize % groups == group),
+                    "group {group}, {nprobe} probes: {found:?}"
+                );
+            }
+            let mut all = coarse_probe_dispatch(&centroids, lists, dim, &q, lists, Some(&graph));
+            all.sort_unstable();
+            assert_eq!(all, (0..lists as u32).collect::<Vec<_>>());
+        }
     }
 }

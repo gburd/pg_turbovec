@@ -219,12 +219,12 @@ pub(crate) unsafe extern "C-unwind" fn amoptions(
             );
         }
         if o.graph {
-            pgrx::ereport!(
+            crate::report_with_hint(
                 pgrx::PgLogLevel::WARNING,
                 pgrx::PgSqlErrorCode::ERRCODE_WARNING_DEPRECATED_FEATURE,
                 "turbovec: the graph option has no effect",
                 "Graph indexes were removed in 2.18.0; the index is built without a graph. \
-                 Use WITH (lists = N) for large tables."
+                 Use WITH (lists = N) for large tables.",
             );
         }
     }

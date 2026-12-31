@@ -854,11 +854,11 @@ pub(crate) unsafe extern "C-unwind" fn ambuild(
     // and the message would be noise.
     const ANN_HINT_MIN_ROWS: u64 = 100_000;
     if state.lists == 0 && !state.colbert && state.heap_seen >= ANN_HINT_MIN_ROWS {
-        pgrx::ereport!(
+        crate::report_with_hint(
             pgrx::PgLogLevel::NOTICE,
             pgrx::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
             format!("turbovec: built a FLAT index over {} rows", state.heap_seen),
-            "A flat scan reads every row's code.  To read only the nearest cells, rebuild WITH (lists = N), N ~ sqrt(row count).  Flat is often faster and more accurate at this scale; see \"Choosing lists\" in the README before switching."
+            "A flat scan reads every row's code.  To read only the nearest cells, rebuild WITH (lists = N), N ~ sqrt(row count).  Flat is often faster and more accurate at this scale; see \"Choosing lists\" in the README before switching.",
         );
     }
 

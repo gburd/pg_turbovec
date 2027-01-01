@@ -1,0 +1,6 @@
+-- pg_turbovec upgrade 2.20.1 -> 2.21.0
+-- Run automatically by `ALTER EXTENSION pg_turbovec UPDATE TO '2.21.0';`.
+--
+-- No new or changed SQL objects.  v2.21.0 makes out-of-core IVF scans faster and
+-- improves recall on ARM.
+-- Intentionally empty apart from this comment.

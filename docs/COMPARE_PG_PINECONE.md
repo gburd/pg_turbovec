@@ -20,6 +20,11 @@ differences under about 30 % are noise.
 | index size | 130 MB | 389 MB | 389 MB |
 | memory per backend | 4.5 MB | 776 MB | 76 MB |
 
+2.21.0 is faster with default settings: on the same kind of host an unfiltered query
+takes 10 ms instead of 28, and one with a 1 % filter 21 ms instead of 29
+([measurements](../benches/results/tv_forks_20270101/FINDINGS.md)).  pg_pinecone was
+not measured again.
+
 Filtered search is close.  Unfiltered search, index size, build time (37 s
 against 143 s) and memory per backend favour pg_pinecone clearly.
 
@@ -123,8 +128,9 @@ pg_turbovec's positioning docs make against HNSW.
 - **Lead with PG 13-19 coverage, the precision knob, and the self-contained,
   corruption-hardened story** in any positioning.  Those are real, current
   advantages.
-- **Close the gap in unfiltered search.**  Over half of a default (out-of-core)
-  query goes into rearranging codes for the SIMD kernels.  Store them ready to
-  scan, as pg_pinecone does.
+- **Close the gap in unfiltered search.**  Since 2.21.0 a default (out-of-core)
+  query spends about 40 % of its shorter time rearranging codes for the SIMD
+  kernels, down from more than half.  Storing them ready to scan, as pg_pinecone does, would
+  save the rest.
 - **Do not claim to be faster than pg_pinecone.**  It is faster in most of what
   was measured.

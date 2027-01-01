@@ -1,0 +1,24 @@
+== probes 16
+    39.31%  turbovec-scan-1  pg_turbovec.so         [.] turbovec::pack::repack_rows_vector_major::<4, 4>
+     8.52%  postgres         postgres               [.] hash_search_with_hash_value
+     7.75%  postgres         libc.so.6              [.] __memcpy_sve
+     6.44%  postgres         pg_turbovec.so         [.] pg_turbovec::index::ivf::coarse_probe
+     5.44%  turbovec-scan-1  libc.so.6              [.] __memcpy_sve
+     5.27%  postgres         pg_turbovec.so         [.] pg_turbovec::index::ivf::rotate_query
+     4.37%  turbovec-scan-1  pg_turbovec.so         [.] turbovec::search::score_block_vm8_single
+     2.95%  turbovec-scan-1  pg_turbovec.so         [.] turbovec::pack::pack_blocked_sequential
+     2.32%  turbovec-scan-1  libc.so.6              [.] __memset_generic
+== probes 64
+    25.35%  turbovec-scan-1  pg_turbovec.so         [.] turbovec::pack::pack_blocked_sequential
+    17.50%  turbovec-scan-1  libc.so.6              [.] __memcpy_sve
+     9.00%  postgres         libc.so.6              [.] __memcpy_sve
+     8.54%  postgres         postgres               [.] hash_search_with_hash_value
+     4.59%  turbovec-scan-1  pg_turbovec.so         [.] turbovec::pack::planes_stats
+     2.68%  turbovec-scan-1  pg_turbovec.so         [.] turbovec::pack::repack_rows_vector_major::<4, 4>
+     2.62%  postgres         pg_turbovec.so         [.] pg_turbovec::index::ivf::coarse_probe
+     2.52%  turbovec-scan-1  libc.so.6              [.] __memset_generic
+     2.49%  postgres         pg_turbovec.so         [.] pg_turbovec::index::ivf::rotate_query
+     2.46%  turbovec-scan-1  pg_turbovec.so         [.] turbovec::search::scan_with_luts::search_single_query_block_parallel_neon:
+     2.04%  postgres         postgres               [.] 0x00000000007b38c4
+     2.02%  turbovec-scan-1  pg_turbovec.so         [.] turbovec::pack::extract_codes_flat
+PROF_DONE

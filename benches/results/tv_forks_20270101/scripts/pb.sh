@@ -1,0 +1,2 @@
+. ~/.cargo/env; for v in base both; do cp ~/pb.rs ~/rb.rs ~/tv_$v/turbovec/examples/; (cd ~/tv_$v/turbovec; cargo build --release --example pb --example rb 2>&1 | grep -E '^error' -A6); done
+for v in base both both base; do echo "== $v"; taskset -c 4 ~/tv_$v/target/release/examples/pb; done; echo "-- repack alone"; taskset -c 4 ~/tv_both/target/release/examples/rb | head -4; bash ~/t2.sh | grep -vE '^ +[0-9]+ \||^ +\||ordered|-->'

@@ -1,0 +1,52 @@
+== base
+n  33000 bits 4 dim  768:     4.00 ms  digest 092890d1877dc8cd
+n  60000 bits 4 dim  768:     7.22 ms  digest 2adee6f86c2613d4
+n  60000 bits 4 dim 1536:    14.22 ms  digest a5b4ffbed985504e
+n  60000 bits 2 dim  768:    39.61 ms  digest 0a695addfc243727
+== both
+n  33000 bits 4 dim  768:     3.36 ms  digest 8ddde702b06ced64
+n  60000 bits 4 dim  768:     4.54 ms  digest 2adee6f86c2613d4
+n  60000 bits 4 dim 1536:     8.89 ms  digest a5b4ffbed985504e
+n  60000 bits 2 dim  768:     2.18 ms  digest 0a695addfc243727
+== both
+n  33000 bits 4 dim  768:     3.43 ms  digest 8ddde702b06ced64
+n  60000 bits 4 dim  768:     4.51 ms  digest 2adee6f86c2613d4
+n  60000 bits 4 dim 1536:     8.49 ms  digest a5b4ffbed985504e
+n  60000 bits 2 dim  768:     2.20 ms  digest 0a695addfc243727
+== base
+n  33000 bits 4 dim  768:     4.07 ms  digest 092890d1877dc8cd
+n  60000 bits 4 dim  768:     7.22 ms  digest 2adee6f86c2613d4
+n  60000 bits 4 dim 1536:    14.25 ms  digest a5b4ffbed985504e
+n  60000 bits 2 dim  768:    39.58 ms  digest 0a695addfc243727
+-- repack alone
+n     64 bits 4 dim  768:      12.8 us   1.93 GB/s  digest 386d1315e135f025
+n   1000 bits 4 dim  768:     154.6 us   2.48 GB/s  digest cc2f6ee3976dd253
+n  16000 bits 4 dim  768:    2555.8 us   2.40 GB/s  digest 3db65c4f6ad3e055
+n  16000 bits 4 dim 1536:    5325.7 us   2.31 GB/s  digest 4b537dc1891db128
+
+thread 'main' (54975) panicked at /rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/std/src/io/stdio.rs:1162:9:
+failed printing to stdout: Broken pipe (os error 32)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+-- A=1
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 187 filtered out; finished in 0.31s
+
+-- TURBOVEC_NO_VECTOR_MAJOR=1
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 187 filtered out; finished in 0.28s
+
+-- TURBOVEC_2BIT_VM8=1
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 187 filtered out; finished in 0.31s
+
+-- all
+      6 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+      6 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+      5 test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+      4 test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+      3 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+      2 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+      2 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+      2 test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+      2 test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+      1 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+      1 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+      1 test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; 
+T2_DONE

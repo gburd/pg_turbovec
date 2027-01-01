@@ -160,7 +160,8 @@ top-10; the filter is independent of vector position, the hard case):
 
 On 1M x 768-d vectors (`lists = 1000`, 2.19.0), a 1 % filter takes 14 to 28 ms
 and a 10 % filter 15 to 25 ms, at recall@10 of 1.000 and 0.971 to 0.999
-([comparison with pg_pinecone](COMPARE_PG_PINECONE.md)).
+([comparison with pg_pinecone](COMPARE_PG_PINECONE.md)).  Since 2.21.0 the slower end,
+which is the default setting, is about a quarter faster.
 
 The single-column index answers quickly and wrongly: it ranks the whole
 index, keeps `search_k` candidates, and the executor throws away nearly all

@@ -1,0 +1,20 @@
+ab13918073989767
+ivf4  default (out of core)  base    p50  27.53.. 28.77 (median  27.76)  p95  36.27  first query   168.1 ms  same rows  recall 0.9760
+ivf4  default (out of core)  full    p50   9.87.. 10.28 (median  10.10)  p95  12.69  first query   151.8 ms  same rows  recall 0.9760
+ivf4  default, 8 probes      base    p50  17.02.. 17.96 (median  17.19)  p95  25.29  first query   158.9 ms  same rows  recall 0.9360
+ivf4  default, 8 probes      full    p50   6.42..  6.66 (median   6.63)  p95   9.14  first query   147.5 ms  same rows  recall 0.9360
+ivf4  default, 64 probes     base    p50  35.18.. 36.33 (median  35.49)  p95  50.45  first query   174.3 ms  same rows  recall 0.9903
+ivf4  default, 64 probes     full    p50  16.56.. 17.85 (median  17.38)  p95  21.97  first query   162.0 ms  same rows  recall 0.9903
+ivf4  1% filter, default     base    p50  29.16.. 30.86 (median  29.43)  p95  30.38  first query   188.5 ms  same rows
+ivf4  1% filter, default     full    p50  20.74.. 22.49 (median  21.39)  p95  22.82  first query   178.7 ms  same rows
+ivf4  in memory              base    p50   4.82..  5.01 (median   4.87)  p95   5.69  first query   647.1 ms  same rows  recall 0.9760
+ivf4  in memory              full    p50   4.87..  5.04 (median   4.96)  p95   5.75  first query   495.0 ms  same rows  recall 0.9760
+ivf2  default (out of core)  base    p50  18.02.. 18.18 (median  18.08)  p95  26.23  first query    75.5 ms  same rows  recall 0.9760
+ivf2  default (out of core)  full    p50   6.02..  6.04 (median   6.04)  p95   7.43  first query    65.7 ms  same rows  recall 0.9760
+flat4 in memory              base    p50  10.18.. 10.28 (median  10.25)  p95  18.83  first query   696.7 ms  same rows  recall 1.0000
+flat4 in memory              full    p50  10.35.. 10.40 (median  10.40)  p95  19.24  first query   529.9 ms  same rows  recall 1.0000
+AB5_DONE
+1 clients: {'base': [39, 39], 'full': [109, 109]}
+8 clients: {'base': [249, 247], 'full': [583, 581]}
+16 clients: {'base': [323, 322], 'full': [865, 862]}
+CONC_DONE

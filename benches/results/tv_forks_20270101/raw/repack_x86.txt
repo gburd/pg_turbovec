@@ -1,0 +1,52 @@
+warning: `package.homepage` is redundant with `package.repository`
+  --> turbovec/Cargo.toml:31:12
+   |
+30 | repository = "https://github.com/RyanCodrai/turbovec"
+   |              ----------------------------------------
+31 | homepage = "https://github.com/RyanCodrai/turbovec"
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+--
+warning: `turbovec` (manifest) generated 1 warning
+   Compiling turbovec v1.1.2 (/home/fedora/tv_repack/turbovec)
+    Finished `release` profile [optimized] target(s) in 10.13s
+== base A=1
+n     64 bits 4 dim  768:      40.3 us   0.61 GB/s  digest 0aa5156e87a07c5d
+n   1000 bits 4 dim  768:     575.6 us   0.67 GB/s  digest 394ac78f864d2bff
+n  16000 bits 4 dim  768:   10056.5 us   0.61 GB/s  digest 5952e51b4020708d
+n  16000 bits 4 dim 1536:   20833.1 us   0.59 GB/s  digest bdc25d925d5e18dc
+n  16000 bits 2 dim  768:    6527.3 us   0.47 GB/s  digest 4386e041ca71c48d
+n  16000 bits 3 dim  768:   10112.3 us   0.46 GB/s  digest 38d754e84bb91e2d
+n  16000 bits 4 dim  384:    5020.9 us   0.61 GB/s  digest 0adf469b8309a6b2
+== repack A=1
+n     64 bits 4 dim  768:       8.7 us   2.82 GB/s  digest 0aa5156e87a07c5d
+n   1000 bits 4 dim  768:      98.4 us   3.90 GB/s  digest 394ac78f864d2bff
+n  16000 bits 4 dim  768:    1800.2 us   3.41 GB/s  digest 5952e51b4020708d
+n  16000 bits 4 dim 1536:    3821.3 us   3.22 GB/s  digest bdc25d925d5e18dc
+n  16000 bits 2 dim  768:     832.9 us   3.69 GB/s  digest 4386e041ca71c48d
+n  16000 bits 3 dim  768:    1594.9 us   2.89 GB/s  digest 38d754e84bb91e2d
+n  16000 bits 4 dim  384:     883.6 us   3.48 GB/s  digest 0adf469b8309a6b2
+== base TURBOVEC_NO_VECTOR_MAJOR=1
+n     64 bits 4 dim  768:      37.3 us   0.66 GB/s  digest e599108a6cfde876
+n   1000 bits 4 dim  768:     570.9 us   0.67 GB/s  digest b840783b71bb5381
+n  16000 bits 4 dim  768:    9814.5 us   0.63 GB/s  digest 6ed2cb8e1156be85
+n  16000 bits 4 dim 1536:   20237.3 us   0.61 GB/s  digest 7b43484aa886aba8
+n  16000 bits 2 dim  768:    6202.7 us   0.50 GB/s  digest 58e49bcf9a73d7d0
+n  16000 bits 3 dim  768:    9719.2 us   0.47 GB/s  digest c1ce9f781db9b533
+n  16000 bits 4 dim  384:    4695.4 us   0.65 GB/s  digest ceb6dd48d56a27e2
+== repack TURBOVEC_NO_VECTOR_MAJOR=1
+n     64 bits 4 dim  768:      10.2 us   2.41 GB/s  digest e599108a6cfde876
+n   1000 bits 4 dim  768:     122.3 us   3.14 GB/s  digest b840783b71bb5381
+n  16000 bits 4 dim  768:    2262.1 us   2.72 GB/s  digest 6ed2cb8e1156be85
+n  16000 bits 4 dim 1536:    5293.4 us   2.32 GB/s  digest 7b43484aa886aba8
+n  16000 bits 2 dim  768:    1157.0 us   2.66 GB/s  digest 58e49bcf9a73d7d0
+n  16000 bits 3 dim  768:    1870.7 us   2.46 GB/s  digest c1ce9f781db9b533
+n  16000 bits 4 dim  384:    1061.2 us   2.89 GB/s  digest ceb6dd48d56a27e2
+-- A=1
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 186 filtered out; finished in 0.30s
+-- TURBOVEC_NO_VECTOR_MAJOR=1
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 186 filtered out; finished in 0.28s
+-- TURBOVEC_2BIT_VM8=1
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 186 filtered out; finished in 0.30s
+-- all
+test result: ok. 194 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.90s
+RB_DONE

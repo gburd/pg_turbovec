@@ -1,0 +1,7 @@
+-- pg_turbovec v2.21.0
+--
+-- MINOR: out-of-core IVF scans are two to three times faster, and searches of
+-- large indexes on ARM find more of the best rows.  See CHANGELOG.md.
+--
+-- No wire-format change (v8), no SQL-surface change.  A minor release because the
+-- candidates of a search on ARM can differ from those of 2.20.1.

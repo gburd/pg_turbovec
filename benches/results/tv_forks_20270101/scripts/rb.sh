@@ -1,0 +1,3 @@
+. ~/.cargo/env; for v in base repack; do cp ~/rb.rs ~/tv_$v/turbovec/examples/; (cd ~/tv_$v/turbovec; cargo build --release --example rb 2>&1 | grep -E '^error|^warning: unused|Finished' -A6 | head -20); done
+for v in base repack repack base; do echo "== $v"; taskset -c 4 ~/tv_$v/target/release/examples/rb; done
+cd ~/tv_repack/turbovec; for e in A=1 TURBOVEC_NO_VECTOR_MAJOR=1 TURBOVEC_2BIT_VM8=1; do echo "-- $e"; env $e cargo test --release --lib repack 2>&1 | grep -E '^test result|FAILED|panicked' | head; done; echo "-- all"; cargo test --release --lib 2>&1 | grep -E '^test result|FAILED|panicked' | head; echo RB_DONE

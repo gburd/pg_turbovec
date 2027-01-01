@@ -4,6 +4,43 @@ All notable changes to `pg_turbovec` are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.21.0] — 2027-01-01
+
+MINOR: **queries of large IVF indexes are about three times faster with default
+settings, and searches of large indexes on ARM find more of the best candidates.**
+No wire-format change (`MetaPageData::version` stays **8**), no SQL change, no
+REINDEX.
+
+### Changed
+
+- **Out-of-core IVF scans are faster** (`turbovec.out_of_core`, the default for
+  larger indexes).  Most of their time went into putting the stored codes into the
+  order that the CPU kernels read.  On 1M x 768-d vectors the median query fell from
+  28 to 10 ms on x86 and to 8 ms on ARM, and 16 clients get about three times as
+  many queries a second.  With a 1 % filter it fell from 29 to 21 ms.  The results
+  are the same.
+- **The first query of a session on a large index is faster**, for the same reason:
+  697 to 530 ms (x86) for a flat 4-bit index of 1M rows.
+
+### Fixed
+
+- **On ARM, the search of an index with 32,768 or more rows missed candidates that
+  it finds on x86**, because it ranked them more coarsely.  At 4 bits and 128
+  candidates it missed 1.19 % of what a full scan of the codes finds, and now 0.71 %.
+  Candidates are ranked by exact distance afterwards, so query results rarely
+  change.  The finer ranking costs under 0.1 ms a query, up to 9 % of the index
+  search below 200,000 rows and nothing measurable from 400,000.
+
+Both come from forks of turbovec: the fix from `ai-pipestream/turbovec`, and the
+idea for the faster scan from `vishwakulkarni/turbovec`.  Measurements:
+`benches/results/tv_forks_20270101/`.
+
+### Migration
+
+`ALTER EXTENSION pg_turbovec UPDATE TO '2.21.0';` after installing the library.
+Reconnect pooled sessions; restart a server that preloads the library.  No
+REINDEX.
+
 ## [2.20.1] — 2027-01-01
 
 PATCH: **queries of small 4-bit indexes are faster.**  No wire-format change

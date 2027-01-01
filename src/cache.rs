@@ -771,9 +771,8 @@ impl OocIvfIndex {
             // pre-parallel path). `cslots` are compact-slot indices.
             // On a 1-thread pool so the chunk's own turbovec search cannot
             // fan out onto rayon's global pool.
-            let res = single_thread_pool().install(|| {
-                self.search_compact_chunk(&compact_codes, &compact_scales, 0, n_compact, query, k)
-            });
+            let res = single_thread_pool()
+                .install(|| self.search_compact_chunk(compact_codes, compact_scales, 0, query, k));
             (res.scores, res.indices)
         } else {
             self.search_compact_parallel(&compact_codes, &compact_scales, query, k, t)
@@ -802,44 +801,27 @@ impl OocIvfIndex {
         }
     }
 
-    /// Fine-scan a contiguous chunk `[row_start, row_end)` of the
-    /// gathered compact codes for the local top-`k`, returning
-    /// compact-slot indices (already offset by `row_start`, so they
-    /// are global compact slots, not chunk-local). Builds a throwaway
-    /// [`TurboQuantIndex`] over the chunk's rows with identity TQ+
-    /// (matches the relfile codes) and the shared rotation / codebook
-    /// handed over as borrowed prepared caches, so only the SIMD
-    /// re-block is recomputed — bounded by the chunk row count. Pure
-    /// compute over the passed-in slices (`Send`-safe); the parallel
-    /// path calls it from rayon worker threads.
-    #[allow(clippy::too_many_arguments)]
+    /// Search the rows of `codes` and `scales`, which are the compact rows from
+    /// `row_start` on, for their top `k`.  The slots returned are compact slots.
+    ///
+    /// Pure compute, so that the parallel path can call it from rayon workers.
     fn search_compact_chunk(
         &self,
-        compact_codes: &[u8],
-        compact_scales: &[f32],
+        codes: Vec<u8>,
+        scales: Vec<f32>,
         row_start: usize,
-        row_end: usize,
         query: &[f32],
         k: usize,
     ) -> SearchResults {
-        let n_rows = row_end - row_start;
-        let stride = self.codes_stride as usize;
-        let codes = &compact_codes[row_start * stride..row_end * stride];
-        let scales = &compact_scales[row_start..row_end];
         let dim_opt = if self.dim == 0 { None } else { Some(self.dim) };
-        // wire v8 / turbovec 1.0.0: no `from_parts_with_prepared_borrowed`
-        // (zero-copy variant removed). Build the throwaway chunk index
-        // via owned `from_parts` (clones the chunk slices) with the
-        // parent's TQ+ calibration (empty = identity for a pg_turbovec
-        // index, which never calibrates today — see P1_PROGRESS.md), then
-        // `prepare()` so the codebook/rotation/blocked caches are built
-        // once for the chunk. Zero-copy is a P3 perf item (D-zerocopy).
+        // An index for this one search.  Preparing it puts the codes into the
+        // layout that the kernels read.
         let sub = TurboQuantIndex::from_parts(
             dim_opt,
             self.bit_width,
-            n_rows,
-            codes.to_vec(),
-            scales.to_vec(),
+            scales.len(),
+            codes,
+            scales,
             self.tqplus_shift.clone(),
             self.tqplus_scale.clone(),
         )
@@ -887,7 +869,9 @@ impl OocIvfIndex {
             bounds
                 .par_iter()
                 .map(|&(s, e)| {
-                    self.search_compact_chunk(compact_codes, compact_scales, s, e, query, k)
+                    let stride = self.codes_stride as usize;
+                    let codes = compact_codes[s * stride..e * stride].to_vec();
+                    self.search_compact_chunk(codes, compact_scales[s..e].to_vec(), s, query, k)
                 })
                 .collect()
         };

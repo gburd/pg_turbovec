@@ -151,3 +151,52 @@ misses more of the exact top k: 1.18 % against 0.83 % at 4 bits, k = 1,000, on
 here and not taken: it changes results on ARM, so it needs its own recall and latency
 measurements, and a minor release.  Its other patches (mapped files, streaming,
 search floors) serve distributed search.
+
+## 2027-01-01: every fork surveyed; carries #11 (`66bfe36`) and #12 (`a5977f1`)
+
+upstream `main` is still `c3b043b`.  Of its 1,508 forks, 20 are gone or private.
+113 have branch tips that upstream never had, most of them old copies from before
+upstream rewrote its history.  Compared by patch and by commit subject, 183 commits
+that touch Rust code are new, in 25 forks.
+
+Taken:
+
+- **Carry #11**, from `ai-pipestream/turbovec` (`3bceeac`, Kristian Rickert): on
+  aarch64 a lone query of a staged search read coarser sign tables than a batch.
+  The claim holds.  On their kind of data (40,000 random rows) it missed 1.23 % of
+  the whole-index scan's top 1,000 at 4 bits, and a batch 0.80 %.  On 1M real
+  vectors the gap is smaller at k = 1,000 (0.20 and 0.07 %) and larger at the k that
+  pg_turbovec uses (1.19 and 0.71 % at k = 128).
+- **Carry #12**, from an idea in `vishwakulkarni/turbovec` (`ef9c652`): write the
+  kernels' layout in place instead of through buffers.  Their code works bit by bit,
+  for a layout of July 2026; ours is new.
+
+Looked at and not taken:
+
+- `ai-pipestream/turbovec`: mapped files, streaming results, a shared score floor,
+  exhaustive search, and appends that keep the centre term.  They serve distributed
+  search, several threads per query, or calibrated indexes, and we have none of
+  these.
+- `edwinyyyu/turbovec`: an IVF index on disk with its own maintenance.  PostgreSQL
+  does that part here.  Two of its measurements matter to us.  A two-level centroid
+  index loses too many cells when a query probes several of them, while a graph over
+  the centroids does better, which is what we use.  And decoding through bit planes
+  cost it 18 times more than reading the code bytes.
+- `mc-cloude/turbovec`: 56 experiments on loading and saving turbovec's own files,
+  which we don't use.
+- `maximilliangrand/turbovec`: avoids nested parallel work in single queries.
+  Upstream has since rewritten that code.
+- `AdaWorldAPI/turbovec`: 9-bit codebooks, and an AVX2 kernel moved to another
+  library.
+- `faysou`, `GitTuanKiet`, `Suren2009`, and others: cache files, memory-mapped
+  indexes, 8- and 16-bit codes, and bindings for other languages.
+- `smarthi/turbovec`: removes `bit_width = 3`, which we offer.
+- The other forks: build fixes, input checks, and early bug fixes that upstream has
+  since made in its own way, or servers and bindings.
+
+Both carries were reviewed independently.  No result was wrong.  91,038 shapes gave
+the same repacked bytes as before.  A lone query equals its batch on one thread only:
+with more, each thread keeps its own shortlist, on x86 as well and before this change.
+
+Measurements: `benches/results/tv_forks_20270101/`.  Both are good upstream
+candidates.  Not filed.

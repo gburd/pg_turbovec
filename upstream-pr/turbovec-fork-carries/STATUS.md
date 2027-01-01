@@ -123,3 +123,31 @@ the parallel out-of-core scan gives each task an index of its own.  20 rounds of
 40 parallel scans after inserts on an AVX-512 VBMI host finished
 (`benches/results/pgvector_column_20261231/raw/dead.txt`).  Take upstream's fix
 when there is one.
+
+## 2027-01-01: every upstream branch read; carry #10 (`2a00aab`)
+
+upstream `main` has not moved (`c3b043b`, 1.1.2).  What its other branches hold:
+
+- `fix/masked-parallel-gate`: already in `main`, squashed as #556 and #558.  The
+  source files of its tip and of `f783de5` are identical.
+- `perf/2bit-hillclimb-2`: already in `main`: #549 contains its last commit.
+- `security/agent-token-isolation` (PR #566): upstream's CI only.  Its fork-side
+  risk does not apply, since the fork has no secrets.
+- `feat/ivf-residual`: an IVF index type that we don't need, with its own file
+  layout, plus two general ideas that we do.  Carry #10 takes those two.
+
+Carry #10 is adapted from `eb23127` (run the last batch at its own width) and
+`26a86d2` (build no tables that the permute-dot kernel does not read).  Upstream
+limits the second to its IVF type; here it applies to every 4-bit search.  Results
+are bit-identical, pinned by `every_batch_width_scores_like_a_lone_query`.
+Measurements: `benches/results/tv_carry10_20270101/`.  A good upstream candidate.
+Not filed.
+
+Other forks are not upstream, but one has a fix that concerns us.
+`ai-pipestream/turbovec` `main` (`3bceeac`, 2026-12-30) reports that on aarch64 the
+staged search gives a query alone coarser sign tables than a query in a batch, so it
+misses more of the exact top k: 1.18 % against 0.83 % at 4 bits, k = 1,000, on
+40,000 random rows.  PostgreSQL always searches one query at a time.  Not verified
+here and not taken: it changes results on ARM, so it needs its own recall and latency
+measurements, and a minor release.  Its other patches (mapped files, streaming,
+search floors) serve distributed search.

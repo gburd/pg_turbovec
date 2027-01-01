@@ -133,7 +133,7 @@ backward-compatibly (a v4 binary reads v3 indexes as flat, no
 REINDEX). Future majors should attempt to remain online-upgradable
 from the 1.x line unless the cost of doing so is prohibitive.
 
-### Current (as of v2.20.0, 2026-12-31)
+### Current (as of v2.20.1, 2027-01-01)
 
 `docs/UPGRADING.md` holds the authoritative, per-release migration matrix —
 it is updated every release and drift-check enforces that. The summary:
@@ -155,13 +155,14 @@ it is updated every release and drift-check enforces that. The summary:
 | 2.17.2      | 2.18.0 | `ALTER EXTENSION` only, no REINDEX. **MINOR:** graph kind removed (old graph indexes are scanned as flat), queries without ORDER BY no longer come back empty with `enable_seqscan = off`, 3 GUCs gone. |
 | 2.18.0      | 2.19.0 | `ALTER EXTENSION` only, no REINDEX, **new library first** (restart if preloaded): the handler's C symbol is new, so an old library errors instead of misreading a range key as `=`. **MINOR:** ranges, arrays and timestamps on the filter column; top-k heap in turbovec (carry #9); failed scans free their state. |
 | 2.19.0      | 2.20.0 | `ALTER EXTENSION` only, no REINDEX. **MINOR:** `turbovec.enable_pgvector()` creates opclasses for pgvector's own `vector` columns; an `ORDER BY` on a NULL query returns rows instead of an error; the planner sees the scan's cost as startup cost. |
+| 2.20.0      | 2.20.1 | `ALTER EXTENSION` only, no REINDEX. **PATCH:** turbovec carry #10, faster queries of 4-bit indexes under 32,768 rows; results bit-identical. |
 
 One exception worth knowing: a **`bit_width = 1`** index created before
 v2.7.0 that took inserts after a VACUUM should be `REINDEX`ed — v2.7.0 fixed
 a tombstone-resurrection bug in the BQ insert path. 2/3/4-bit was never
 affected.
 
-### Where the project actually is (v2.20.0)
+### Where the project actually is (v2.20.1)
 
 Per-release detail lives in `CHANGELOG.md`; this section is only what an
 agent needs to orient. Do not add release blurbs here — they go stale and

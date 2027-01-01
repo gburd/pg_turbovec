@@ -1,7 +1,7 @@
 [package]
 name = "pg_turbovec"
 description = "PostgreSQL extension: vector index backed by the TurboQuant quantizer (turbovec)"
-version = "2.20.0"
+version = "2.20.1"
 edition = "2024"
 rust-version = "1.96.0"
 authors = ["Greg Burd <greg@burd.me>"]
@@ -44,7 +44,7 @@ pg_test = []
 
 [dependencies]
 pgrx = "=0.19.4"
-turbovec = { git = "https://github.com/gburd/turbovec.git", rev = "0c6ca16e072ad41b3103e4483bff8e02addc369e", features = ["mask-skip-counter"] }
+turbovec = { git = "https://github.com/gburd/turbovec.git", rev = "2a00aaba877b0fe9f655ac17972230ffb1b01ba1", features = ["mask-skip-counter"] }
 # ^ turbovec 1.1.2 (upstream c3b043b: staged search keeps the scan's recall on
 #   bunched corpora) + SIX additive fork carries on branch
 #   gburd/turbovec@main (= pgtv-2.12.1-port + carry #6): `pub fn repack` (3ed5708), the
@@ -64,6 +64,8 @@ turbovec = { git = "https://github.com/gburd/turbovec.git", rev = "0c6ca16e072ad
 #   (Bessa et al., Meta FAIR, arXiv 2611.09501) -- which pg_turbovec's IVF
 #   coarse trainer uses (e-means default; see `turbovec.ivf_use_emeans`).
 #   Carry #9 (0c6ca16): the top-k of a search is a binary heap.
+#   Carry #10 (2a00aab): a 4-bit search of one query over a small index does
+#   no work for absent queries, adapted from upstream's feat/ivf-residual.
 #   Upstream issues #545/#546/#547. We persist only packed codes, never
 #   turbovec's v8 file container, so its file format does not touch our wire
 #   format. Pinned by git rev so the port builds anywhere.

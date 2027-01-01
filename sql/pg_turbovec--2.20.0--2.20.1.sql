@@ -1,0 +1,6 @@
+-- pg_turbovec upgrade 2.20.0 -> 2.20.1
+-- Run automatically by `ALTER EXTENSION pg_turbovec UPDATE TO '2.20.1';`.
+--
+-- No new or changed SQL objects.  v2.20.1 makes searches of small 4-bit
+-- indexes faster.
+-- Intentionally empty apart from this comment.

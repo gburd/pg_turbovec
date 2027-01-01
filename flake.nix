@@ -63,7 +63,7 @@
         cargoLock = {
           lockFile = ./Cargo.lock;
           outputHashes = {
-            "turbovec-1.1.2" = "sha256-kunRRvZ0uU/hQ6GFzvpEsumHtZAZ82Hfn6B0g2RJw/w=";
+            "turbovec-1.1.2" = "sha256-LQcLFYufomMrbdFrBtmgnhgZpO2lc9pPXOgOX8HpZn0=";
           };
         };
 
@@ -74,7 +74,7 @@
           postgresql:
           pkgs.buildPgrxExtension {
             pname = "pg_turbovec";
-            version = "2.20.0";
+            version = "2.20.1";
             src = self;
             inherit postgresql cargoLock;
             cargo-pgrx = cargo-pgrx_0_19;

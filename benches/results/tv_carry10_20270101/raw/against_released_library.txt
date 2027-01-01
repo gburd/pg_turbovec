@@ -1,0 +1,9 @@
+ivf4  default (out of core)  p50 2.20.0  28.69.. 29.11  candidate  27.71.. 27.76 ms  x1.04  p95  37.54 ->  35.79  results identical  recall 0.9760
+ivf4  default, 8 probes      p50 2.20.0  18.14.. 18.23  candidate  17.33.. 17.52 ms  x1.04  p95  26.63 ->  25.56  results identical  recall 0.9360
+ivf4  in memory              p50 2.20.0   4.94..  5.02  candidate   4.97..  5.02 ms  x1.00  p95   5.79 ->   5.77  results identical  recall 0.9760
+ivf4  in memory, 8 probes    p50 2.20.0   5.49..  5.51  candidate   5.44..  5.47 ms  x1.01  p95   6.05 ->   5.98  results identical  recall 0.9360
+ivf4  1% filter, default     p50 2.20.0  31.24.. 31.57  candidate  30.36.. 30.50 ms  x1.03  p95  31.87 ->  31.00  results identical
+ivf4  1% filter, in memory   p50 2.20.0  15.33.. 15.51  candidate  15.64.. 15.97 ms  x0.98  p95  15.72 ->  16.10  results identical
+flat4 in memory              p50 2.20.0  10.46.. 10.58  candidate  10.47.. 10.53 ms  x1.00  p95  19.33 ->  19.37  results identical  recall 1.0000
+ivf2  default (out of core)  p50 2.20.0  19.16.. 19.25  candidate  17.86.. 18.11 ms  x1.07  p95  27.66 ->  25.92  results identical  recall 0.9760
+AB2_DONE

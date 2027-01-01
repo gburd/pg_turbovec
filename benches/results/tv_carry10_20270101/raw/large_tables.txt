@@ -1,0 +1,5 @@
+ivf4  default (out of core)  p50 control  27.55.. 27.76  candidate  27.34.. 27.84 ms  x1.00  p95  36.00 ->  35.71  results identical  recall 0.9760
+ivf4  default, 8 probes      p50 control  17.33.. 17.49  candidate  17.10.. 17.54 ms  x1.01  p95  25.45 ->  25.35  results identical  recall 0.9360
+ivf4  1% filter, default     p50 control  30.47.. 30.55  candidate  30.36.. 30.80 ms  x1.00  p95  31.07 ->  31.06  results identical
+ivf2  default (out of core)  p50 control  17.59.. 18.08  candidate  16.92.. 18.15 ms  x1.00  p95  25.64 ->  25.91  results identical  recall 0.9760
+AB2_DONE

@@ -1,0 +1,27 @@
+== x86
+CPU(s):                                  32
+Model name:                              Intel(R) Xeon(R) Platinum 8488C
+Thread(s) per core:                      2
+L2 cache:                                32 MiB (16 instances)
+L3 cache:                                105 MiB (1 instance)
+7.3.11-200.fc44.x86_64
+governor: not exposed
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== arm
+CPU(s):                                  16
+Model name:                              Neoverse-V2
+Thread(s) per core:                      1
+L2 cache:                                32 MiB (16 instances)
+L3 cache:                                36 MiB (1 instance)
+7.3.11-200.fc44.aarch64
+governor: not exposed
+rustc 1.101.0 (4fe83d837 2026-12-22)
+== bench
+CPU(s):                                  16
+Model name:                              Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz
+Thread(s) per core:                      2
+L2 cache:                                10 MiB (8 instances)
+L3 cache:                                54 MiB (1 instance)
+7.0.0-1021-aws
+governor: not exposed
+rustc 1.101.0 (4fe83d837 2026-12-22)

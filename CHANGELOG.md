@@ -4,6 +4,27 @@ All notable changes to `pg_turbovec` are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.20.1] — 2027-01-01
+
+PATCH: **queries of small 4-bit indexes are faster.**  No wire-format change
+(`MetaPageData::version` stays **8**), no SQL change, results bit-identical.
+
+### Changed
+
+- **A query of a 4-bit index with fewer than 32,768 rows does less work**, on
+  x86 CPUs with AVX-512 VBMI and VNNI, and on ARM.  turbovec computed distances for
+  seven absent queries (x86), and built tables that nothing read.  On a table of
+  30,000 rows with 768 dimensions the median query fell from 2.2 to 1.4 ms, and on
+  one of 10,000 rows from 1.35 to 0.92 ms.  Larger indexes, other CPUs, and 1- and
+  2-bit indexes are unchanged.
+  See `benches/results/tv_carry10_20270101/`.
+
+### Migration
+
+`ALTER EXTENSION pg_turbovec UPDATE TO '2.20.1';` after installing the library.
+Reconnect pooled sessions; restart a server that preloads the library.  No
+REINDEX.
+
 ## [2.20.0] — 2026-12-31
 
 MINOR: **a turbovec index can be built on a column of pgvector's own `vector`

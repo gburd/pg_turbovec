@@ -1,0 +1,6 @@
+-- pg_turbovec v2.20.1
+--
+-- PATCH: faster searches of small 4-bit indexes, from a newer turbovec.  See
+-- CHANGELOG.md.
+--
+-- No wire-format change (v8), no SQL-surface change.

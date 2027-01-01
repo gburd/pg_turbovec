@@ -1,0 +1,7 @@
+2000  flat                   p50 control   1.32..  1.34  candidate   1.22..  1.24 ms  x1.08  p95   1.38 ->   1.27  results identical
+2000  flat, rerank x1        p50 control   0.28..  0.28  candidate   0.17..  0.17 ms  x1.62  p95   0.31 ->   0.20  results identical
+10000 flat                   p50 control   1.35..  1.40  candidate   0.92..  0.97 ms  x1.44  p95   1.48 ->   1.10  results identical
+10000 flat, rerank x1        p50 control   0.61..  0.61  candidate   0.29..  0.30 ms  x2.04  p95   0.66 ->   0.35  results identical
+30000 flat                   p50 control   2.18..  2.21  candidate   1.38..  1.40 ms  x1.58  p95   2.33 ->   1.54  results identical
+30000 flat, rerank x1        p50 control   1.37..  1.37  candidate   0.54..  0.62 ms  x2.35  p95   1.42 ->   0.66  results identical
+AB4_DONE

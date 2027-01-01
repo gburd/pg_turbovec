@@ -1,0 +1,18 @@
+    Finished `release` profile [optimized] target(s) in 7.76s
+    Finished `release` profile [optimized] target(s) in 7.77s
+dim 768 bits 4 n     32: base     31.7..    31.8 us  tail      4.5..     4.5 us  x7.04  results identical
+dim 768 bits 4 n   1000: base     46.5..    46.6 us  tail     19.7..    19.7 us  x2.36  results identical
+dim 768 bits 4 n   4000: base     88.8..    89.5 us  tail     62.0..    62.3 us  x1.43  results identical
+dim 768 bits 4 n  16000: base    259.1..   263.4 us  tail    230.7..   234.0 us  x1.12  results identical
+dim 768 bits 4 n  32000: base    499.3..   511.6 us  tail    470.9..   481.5 us  x1.06  results identical
+dim 1024 bits 4 n     32: base     41.5..    41.5 us  tail      5.9..     5.9 us  x7.03  results identical
+dim 1024 bits 4 n   1000: base     60.9..    61.0 us  tail     25.3..    25.4 us  x2.41  results identical
+dim 1024 bits 4 n   4000: base    118.1..   118.9 us  tail     82.1..    83.5 us  x1.44  results identical
+dim 1024 bits 4 n  16000: base    348.9..   355.9 us  tail    308.6..   318.4 us  x1.13  results identical
+dim 1024 bits 4 n  32000: base    694.9..   726.4 us  tail    641.8..   684.2 us  x1.08  results identical
+dim 768 bits 2 n     32: base      9.6..     9.6 us  tail      9.2..     9.2 us  x1.04  results identical
+dim 768 bits 2 n   1000: base     19.4..    19.5 us  tail     19.0..    19.1 us  x1.02  results identical
+dim 768 bits 2 n   4000: base     45.4..    45.7 us  tail     45.0..    45.2 us  x1.01  results identical
+dim 768 bits 2 n  16000: base    150.9..   152.5 us  tail    150.7..   152.0 us  x1.00  results identical
+dim 768 bits 2 n  32000: base    288.5..   292.9 us  tail    287.6..   294.3 us  x1.00  results identical
+MB_DONE

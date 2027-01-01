@@ -1,0 +1,3 @@
+# Micro A/B: same example against the pinned library (base) and the candidate (tail). Interleaved, minimum of runs.
+. ~/.cargo/env; for v in base tail; do cp ~/one_query.rs ~/tv_$v/turbovec/examples/; (cd ~/tv_$v/turbovec && RUSTFLAGS="" cargo build --release --example one_query 2>&1 | grep -E '^error|warning: unused|Finished'); cp $(ls -t ~/tv_$v/target/release/examples/one_query | head -1) ~/oq_$v; done
+for a in "768 4" "1024 4" "768 2"; do for r in 1 2 3; do for v in base tail tail base; do echo "$v $(taskset -c 3 ~/oq_$v $a | tr '\n' '|')"; done; done | python3 ~/mbsum.py; done; echo MB_DONE

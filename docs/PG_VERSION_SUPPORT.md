@@ -6,7 +6,7 @@ every push (`cargo pgrx init --download`), so the "Tested patch" column below
 is the floor at the time of writing, not a pin.
 
 The test count is the same on every version: **506 passed / 3 ignored** as of
-v2.20.0.
+v2.20.1.
 
 | Version | Status | Tests | Notes |
 |---|---|---|---|
